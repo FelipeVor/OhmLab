@@ -129,7 +129,7 @@ h1 span, .challenge-intro h2 span { color: var(--green); }
 #grid-pattern circle { fill: #dce5dc; }
 #circuit-layer { overflow: visible; }
 .wire-segment { cursor: pointer; }
-.wire-hit { fill: none; stroke: transparent; stroke-width: 16; stroke-linecap: round; stroke-linejoin: round; pointer-events: stroke; }
+.wire-hit { fill: none; stroke: transparent; stroke-width: 18; stroke-linecap: round; stroke-linejoin: round; pointer-events: stroke; }
 .wire-path { fill: none; stroke: #6c9878; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .wire-segment.selected .wire-path { stroke: #d39a43; stroke-width: 4; }
 .component { cursor: grab; outline: none; }
@@ -632,7 +632,113 @@ h1 span, .challenge-intro h2 span { color: var(--green); }
   .sandbox-screen .component-inspector { min-height: 0; border-right: 0; border-bottom: 1px solid #e9eee8; }
 }
 .wire-preview { fill: none; stroke: #4a8d63; stroke-width: 3; stroke-dasharray: 8 6; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-.junction-node { fill: #347950; stroke: #fff; stroke-width: 1.5; pointer-events: none; }
+.selection-marquee,
+.marquee-rect {
+  fill: rgba(48, 137, 165, .14);
+  stroke: #3089a5;
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+  pointer-events: none;
+}
+.marquee-rect[hidden],
+.selection-marquee[hidden] {
+  display: none;
+}
+.context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid #d7e1db;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 10px 30px rgba(25, 48, 38, .18);
+}
+.context-menu[hidden] { display: none; }
+.context-menu button,
+.context-menu input {
+  width: 100%;
+}
+.context-menu button {
+  min-height: 34px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #35483e;
+  text-align: left;
+  cursor: pointer;
+}
+.context-menu button:hover,
+.context-menu button:focus-visible { background: #edf5ef; outline: none; }
+.context-menu label {
+  display: grid;
+  grid-template-columns: 1fr 52px;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 7px;
+  color: #617068;
+  font-size: 11px;
+}
+.context-menu input {
+  height: 30px;
+  border: 1px solid #d4dfd8;
+  border-radius: 5px;
+  padding: 0 6px;
+}
+.context-menu-value {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid #e7eeea;
+}
+.context-menu .context-apply-button {
+  min-height: 30px;
+  padding: 0 10px;
+  background: #edf5ef;
+  color: #176b78;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+}
+.context-menu .context-apply-button:hover,
+.context-menu .context-apply-button:focus-visible {
+  background: #dceff0;
+}
+.wire-edit-handle {
+  fill: #fff;
+  stroke: #d39a43;
+  stroke-width: 2;
+  cursor: move;
+  pointer-events: none;
+}
+.wire-end-dot { fill: #fff4dc; stroke-width: 2.5; }
+.wire-waypoint-dot { fill: #fff; stroke-width: 2; }
+.wire-handle-hit { fill: transparent; stroke: transparent; pointer-events: all; }
+.wire-end-handle { cursor: grab; }
+.wire-end-handle:active { cursor: grabbing; }
+.wire-waypoint-handle { cursor: move; }
+.wire-handles-layer .wire-segment-drag { cursor: move; }
+.snap-target-ring {
+  fill: rgba(25, 152, 182, .16);
+  stroke: #1998b6;
+  stroke-width: 2;
+  pointer-events: none;
+}
+.snap-target-ring.is-branch {
+  fill: rgba(211, 154, 67, .24);
+  stroke: #d39a43;
+  stroke-width: 2.2;
+}
+.terminal.snap-target .terminal-hit {
+  fill: rgba(25, 152, 182, .22);
+  stroke: #1998b6;
+  stroke-width: 2;
+}
+.wire-group.selected .wire-hit { cursor: move; }
+.junction-node,
+.junction-dot { fill: #347950; stroke: #fff; stroke-width: 1.5; pointer-events: none; }
 .rotation-handle { cursor: grab; }
 .rotation-handle circle { fill: #fff; stroke: #d29a42; stroke-width: 1.5; }
 .rotation-handle text { fill: #9c6c22; font: 13px "Segoe UI", sans-serif; text-anchor: middle; pointer-events: none; }
@@ -878,7 +984,7 @@ body {
 .battery-plate, .switch-blade { stroke: #a96135; }
 .polarity { fill: #a96135; }
 .terminal-dot { stroke: #176b78; }
-.terminal-node, .junction-node { fill: #176b78; }
+.terminal-node, .junction-node, .junction-dot { fill: #176b78; }
 .wire-preview { stroke: var(--electric); }
 .rotation-handle circle { stroke: var(--copper); }
 .rotation-handle text { fill: #925329; }

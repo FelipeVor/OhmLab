@@ -16,11 +16,44 @@ type Component = {
   value: number;
   closed?: boolean;
 };
-type Wire = { id: string; from: string; to: string; points: Point[] };
+type WireEnd =
+  | { kind: 'terminal'; componentId: string; side: Side }
+  | { kind: 'point'; x: number; y: number };
+type Wire = { id: string; from: WireEnd; to: WireEnd; waypoints: Point[] };
 type Junction = { id: string; x: number; y: number };
-type WireDraft = { from: string; points: Point[]; cursor: Point; pointerId: number | null; moved: boolean };
+type SnapTarget = { end: WireEnd; point: Point; terminalId?: string; wireId?: string };
+type WireDraft = {
+  from: WireEnd;
+  points: Point[];
+  cursor: Point;
+  pointerId: number | null;
+  moved: boolean;
+  bend: 'h' | 'v';
+  continueWireId?: string;
+  continueEnd?: 'start' | 'end';
+};
+type WireEdit = {
+  wireId: string;
+  pointerId: number;
+  kind: 'segment' | 'vertex' | 'endpoint';
+  index: number;
+  endpoint?: 'start' | 'end';
+  start: Point;
+  origRoute: Point[];
+  horizontal?: boolean;
+};
 type ComponentDrag = { id: string; pointerId: number; offsetX: number; offsetY: number };
 type ComponentRotation = { id: string; pointerId: number; start: Point; rotated: boolean };
+type Marquee = { pointerId: number; start: Point; current: Point; additive: boolean };
+type GroupDrag = {
+  pointerId: number;
+  start: Point;
+  componentIds: string[];
+  wireIds: string[];
+  origins: Map<string, Point>;
+  wireOrigins: Map<string, Point[]>;
+  wireEndOrigins: Map<string, { from?: Point; to?: Point }>;
+};
 type Reading = { voltage: number; current: number };
 type Analysis = {
   error?: string;
@@ -49,6 +82,7 @@ type LessonSlide = { title: string; body: string; points: string[]; formula?: st
 type MissionStep = { title: string; detail: string; complete: boolean };
 
 const GRID = 48;
+const SNAP_RADIUS = 16;
 const WIDTH = 768;
 const HEIGHT = 432;
 const QUESTIONS_PER_MODULE = 5;
@@ -161,13 +195,19 @@ const state: {
   wireDraft: WireDraft | null;
   selectedId: string | null;
   selectedWireId: string | null;
+  selectedIds: Set<string>;
+  selectedWireIds: Set<string>;
+  marquee: Marquee | null;
+  groupDragging: GroupDrag | null;
   pendingTerminal: string | null;
+  snapTarget: SnapTarget | null;
   message: string;
   selectedOption: number;
   checked: boolean;
   nextId: number;
   dragging: ComponentDrag | null;
   rotating: ComponentRotation | null;
+  wireEdit: WireEdit | null;
   suppressCanvasClick: boolean;
 } = {
   screen: 'welcome',
@@ -184,13 +224,19 @@ const state: {
   wireDraft: null,
   selectedId: null,
   selectedWireId: null,
+  selectedIds: new Set(),
+  selectedWireIds: new Set(),
+  marquee: null,
+  groupDragging: null,
   pendingTerminal: null,
+  snapTarget: null,
   message: 'Escolha um componente para posicioná-lo ou selecione uma conexão para montar o circuito.',
   selectedOption: -1,
   checked: false,
   nextId: 1,
   dragging: null,
   rotating: null,
+  wireEdit: null,
   suppressCanvasClick: false,
 };
 
@@ -243,6 +289,34 @@ function terminalId(componentId: string, side: Side): string {
   return `${componentId}:${side}`;
 }
 
+function parseTerminalId(id: string): Extract<WireEnd, { kind: 'terminal' }> | null {
+  const [componentId, side] = id.split(':') as [string, Side];
+  if (!componentId || (side !== 'a' && side !== 'b')) return null;
+  return { kind: 'terminal', componentId, side };
+}
+
+function isTerminalEnd(end: WireEnd, componentId: string, side: Side): boolean {
+  return end.kind === 'terminal' && end.componentId === componentId && end.side === side;
+}
+
+function pointKey(x: number, y: number): string {
+  return `point:${Math.round(x)},${Math.round(y)}`;
+}
+
+function wireEndKey(end: WireEnd): string {
+  return end.kind === 'terminal' ? terminalId(end.componentId, end.side) : pointKey(end.x, end.y);
+}
+
+function wireEndEquals(a: WireEnd, b: WireEnd): boolean {
+  if (a.kind === 'terminal' && b.kind === 'terminal') {
+    return a.componentId === b.componentId && a.side === b.side;
+  }
+  if (a.kind === 'point' && b.kind === 'point') {
+    return Math.hypot(a.x - b.x, a.y - b.y) < 1;
+  }
+  return false;
+}
+
 function terminalPoint(component: Component, side: Side): Point {
   const direction = side === 'a' ? -1 : 1;
   return component.orientation === 'h'
@@ -250,12 +324,26 @@ function terminalPoint(component: Component, side: Side): Point {
     : { x: component.x, y: component.y + direction * GRID / 2 };
 }
 
-function endpointPoint(endpoint: string): Point | null {
-  const junction = state.junctions.find((item) => item.id === endpoint);
-  if (junction) return { x: junction.x, y: junction.y };
-  const [componentId, side] = endpoint.split(':') as [string, Side];
-  const component = state.components.find((item) => item.id === componentId);
-  return component && (side === 'a' || side === 'b') ? terminalPoint(component, side) : null;
+function wireEndPoint(end: WireEnd): Point | null {
+  if (end.kind === 'point') return { x: end.x, y: end.y };
+  const component = state.components.find((item) => item.id === end.componentId);
+  return component ? terminalPoint(component, end.side) : null;
+}
+
+function simplifyOrthogonalPoints(route: Point[]): Point[] {
+  const deduped = route.filter((pt, idx) => idx === 0 || Math.hypot(pt.x - route[idx - 1].x, pt.y - route[idx - 1].y) > 0.5);
+  if (deduped.length <= 2) return deduped;
+  const result: Point[] = [deduped[0]];
+  for (let i = 1; i < deduped.length - 1; i++) {
+    const prev = result[result.length - 1];
+    const curr = deduped[i];
+    const next = deduped[i + 1];
+    const collinearX = Math.abs(prev.x - curr.x) < 0.5 && Math.abs(curr.x - next.x) < 0.5;
+    const collinearY = Math.abs(prev.y - curr.y) < 0.5 && Math.abs(curr.y - next.y) < 0.5;
+    if (!collinearX && !collinearY) result.push(curr);
+  }
+  result.push(deduped[deduped.length - 1]);
+  return result;
 }
 
 function orthogonalRoute(from: Point, to: Point, waypoints: Point[] = []): Point[] {
@@ -322,12 +410,95 @@ function snap(value: number): number {
 
 function getAnalysis(): Analysis {
   const sets = new DisjointSet();
+  const terminalCoords: { id: string; point: Point }[] = [];
   for (const component of state.components) {
-    sets.add(terminalId(component.id, 'a'));
-    sets.add(terminalId(component.id, 'b'));
+    (['a', 'b'] as const).forEach((side) => {
+      const id = terminalId(component.id, side);
+      sets.add(id);
+      terminalCoords.push({ id, point: terminalPoint(component, side) });
+    });
   }
-  for (const junction of state.junctions) sets.add(junction.id);
-  for (const wire of state.wires) sets.union(wire.from, wire.to);
+  for (const junction of state.junctions) {
+    sets.add(pointKey(junction.x, junction.y));
+  }
+  const connectPointToTerminal = (end: WireEnd): void => {
+    if (end.kind !== 'point') return;
+    const key = pointKey(end.x, end.y);
+    for (const terminal of terminalCoords) {
+      if (Math.hypot(end.x - terminal.point.x, end.y - terminal.point.y) <= 2) {
+        sets.union(key, terminal.id);
+      }
+    }
+  };
+  for (const wire of state.wires) {
+    connectPointToTerminal(wire.from);
+    connectPointToTerminal(wire.to);
+    sets.union(wireEndKey(wire.from), wireEndKey(wire.to));
+  }
+  const routePoints = (wire: Wire): Point[] => {
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
+    return from && to ? orthogonalRoute(from, to, wire.waypoints) : [];
+  };
+  const pointOnSegment = (point: Point, a: Point, b: Point): boolean => {
+    if (Math.abs(a.y - b.y) <= 1) {
+      return Math.abs(point.y - a.y) <= 1
+        && point.x >= Math.min(a.x, b.x) - 1
+        && point.x <= Math.max(a.x, b.x) + 1;
+    }
+    if (Math.abs(a.x - b.x) <= 1) {
+      return Math.abs(point.x - a.x) <= 1
+        && point.y >= Math.min(a.y, b.y) - 1
+        && point.y <= Math.max(a.y, b.y) + 1;
+    }
+    return false;
+  };
+  const candidates: Point[] = [];
+  for (const wire of state.wires) {
+    const route = routePoints(wire);
+    candidates.push(...route);
+  }
+  const routes = state.wires.map((wire) => routePoints(wire));
+  for (let a = 0; a < routes.length; a++) {
+    for (let b = a + 1; b < routes.length; b++) {
+      for (let ai = 1; ai < routes[a].length; ai++) {
+        for (let bi = 1; bi < routes[b].length; bi++) {
+          const aa = routes[a][ai - 1];
+          const ab = routes[a][ai];
+          const ba = routes[b][bi - 1];
+          const bb = routes[b][bi];
+          const horizontalA = Math.abs(aa.y - ab.y) <= 1;
+          const horizontalB = Math.abs(ba.y - bb.y) <= 1;
+          if (horizontalA !== horizontalB) {
+            const horizontal = horizontalA ? { a: aa, b: ab } : { a: ba, b: bb };
+            const vertical = horizontalA ? { a: ba, b: bb } : { a: aa, b: ab };
+            const x = vertical.a.x;
+            const y = horizontal.a.y;
+            if (x >= Math.min(horizontal.a.x, horizontal.b.x) - 1
+              && x <= Math.max(horizontal.a.x, horizontal.b.x) + 1
+              && y >= Math.min(vertical.a.y, vertical.b.y) - 1
+              && y <= Math.max(vertical.a.y, vertical.b.y) + 1) candidates.push({ x, y });
+          }
+        }
+      }
+    }
+  }
+  candidates.push(...terminalCoords.map((terminal) => terminal.point));
+  for (const candidate of candidates) {
+    const key = pointKey(candidate.x, candidate.y);
+    for (const terminal of terminalCoords) {
+      if (Math.hypot(candidate.x - terminal.point.x, candidate.y - terminal.point.y) <= 1) sets.union(key, terminal.id);
+    }
+    for (const wire of state.wires) {
+      const route = routePoints(wire);
+      for (let index = 1; index < route.length; index++) {
+        if (pointOnSegment(candidate, route[index - 1], route[index])) {
+          sets.union(key, wireEndKey(wire.from));
+          sets.union(key, wireEndKey(wire.to));
+        }
+      }
+    }
+  }
   for (const component of state.components) {
     if (component.type === 'switch' && component.closed) {
       sets.union(terminalId(component.id, 'a'), terminalId(component.id, 'b'));
@@ -473,6 +644,17 @@ function makeWirePath(from: Point, to: Point, waypoints: Point[] = []): string {
   return pointsPath(orthogonalRoute(from, to, waypoints));
 }
 
+function makeWirePreviewPath(from: Point, to: Point, waypoints: Point[] = [], bend: 'h' | 'v' = 'h'): string {
+  if (waypoints.length === 0) {
+    if (Math.abs(from.x - to.x) < 1 || Math.abs(from.y - to.y) < 1) return pointsPath([from, to]);
+    const elbow = bend === 'h'
+      ? { x: to.x, y: from.y }
+      : { x: from.x, y: to.y };
+    return pointsPath([from, elbow, to]);
+  }
+  return makeWirePath(from, to, waypoints);
+}
+
 function componentMarkup(component: Component, analysis: Analysis): string {
   const name = componentName(component);
   const label = component.type === 'battery'
@@ -484,7 +666,7 @@ function componentMarkup(component: Component, analysis: Analysis): string {
   const measured = component.type === 'resistor' && reading
     ? `I ${formatCurrent(Math.abs(reading.current))}`
     : '';
-  const selectedClass = state.selectedId === component.id ? ' selected' : '';
+  const selectedClass = state.selectedIds.has(component.id) || state.selectedId === component.id ? ' selected' : '';
   const directionClass = component.orientation === 'v' ? 'vertical' : 'horizontal';
   let symbol = '';
   if (component.type === 'resistor') {
@@ -507,38 +689,140 @@ function componentMarkup(component: Component, analysis: Analysis): string {
   }
   const terminals = (['a', 'b'] as const).map((side) => {
     const point = terminalPoint(component, side);
-    const pending = state.pendingTerminal === terminalId(component.id, side) ? ' pending' : '';
-    const junction = state.wires.filter((wire) => wire.from === terminalId(component.id, side) || wire.to === terminalId(component.id, side)).length >= 2;
-    return `<g class="terminal${pending}" data-terminal="${terminalId(component.id, side)}" transform="translate(${point.x - component.x} ${point.y - component.y})" tabindex="0" role="button" aria-label="Terminal ${side === 'a' ? 'A' : 'B'} do ${name}"><circle class="terminal-hit" r="11" /><circle class="${junction ? 'terminal-node' : 'terminal-dot'}" r="${junction ? 4.5 : 4}" /></g>`;
+    const tid = terminalId(component.id, side);
+    const pending = state.pendingTerminal === tid ? ' pending' : '';
+    const snapHighlight = state.snapTarget?.terminalId === tid ? ' snap-target' : '';
+    const junction = state.wires.filter((wire) => isTerminalEnd(wire.from, component.id, side) || isTerminalEnd(wire.to, component.id, side)).length >= 2;
+    return `<g class="terminal${pending}${snapHighlight}" data-terminal="${tid}" transform="translate(${point.x - component.x} ${point.y - component.y})" tabindex="0" role="button" aria-label="Terminal ${side === 'a' ? 'A' : 'B'} do ${name}"><circle class="terminal-hit" r="11" /><circle class="${junction ? 'terminal-node' : 'terminal-dot'}" r="${junction ? 4.5 : 4}" /></g>`;
   }).join('');
   const labelY = component.orientation === 'h' ? 35 : 40;
+  const showRotateHandle = (state.selectedIds.has(component.id) || state.selectedId === component.id) && state.tool !== 'wire' && !state.wireDraft;
   return `<g class="component ${directionClass}${selectedClass}" data-component-id="${component.id}" transform="translate(${component.x} ${component.y})" tabindex="0" role="group" aria-label="${name}, ${label}. Arraste para mover; pressione R ou Ctrl+arraste para girar.">
     <rect class="component-hit" x="-24" y="-24" width="48" height="48" rx="8" />
     ${symbol}${terminals}
-    ${state.selectedId === component.id ? '<g class="rotation-handle" data-rotate-handle="true" tabindex="0" role="button" aria-label="Girar componente 90 graus"><circle cx="27" cy="-27" r="8" /><text x="27" y="-23">↻</text></g>' : ''}
+    ${showRotateHandle ? '<g class="rotation-handle" data-rotate-handle="true" tabindex="0" role="button" aria-label="Girar componente 90 graus"><circle cx="27" cy="-27" r="8" /><text x="27" y="-23">↻</text></g>' : ''}
     <text class="component-label" x="0" y="${labelY}" text-anchor="middle">${label}</text>
     ${measured ? `<text class="component-measurement" x="0" y="${labelY + 13}" text-anchor="middle">${measured}</text>` : ''}
   </g>`;
 }
 
+function wireSegmentsMarkup(wire: Wire, route: Point[], selected: boolean): string {
+  const selectedClass = selected ? ' selected' : '';
+  return route.slice(0, -1).map((point, index) =>
+    `<g class="wire-segment${selectedClass}" data-wire-id="${wire.id}" data-wire-segment-index="${index}"><path class="wire-hit" d="M ${point.x} ${point.y} L ${route[index + 1].x} ${route[index + 1].y}" /><path class="wire-path" d="M ${point.x} ${point.y} L ${route[index + 1].x} ${route[index + 1].y}" /></g>`
+  ).join('');
+}
+
+function wireHandlesMarkup(wire: Wire, route: Point[]): string {
+  const from = route[0];
+  const to = route[route.length - 1];
+  const corners = route.slice(1, -1);
+  const segmentHits = route.slice(0, -1).map((point, index) =>
+    `<path class="wire-hit wire-segment-drag" data-wire-id="${wire.id}" data-wire-segment-index="${index}" d="M ${point.x} ${point.y} L ${route[index + 1].x} ${route[index + 1].y}" />`
+  ).join('');
+  const waypointHandles = corners.map((point, index) =>
+    `<g class="wire-waypoint-handle" data-wire-id="${wire.id}" data-wire-waypoint="${index}" transform="translate(${point.x} ${point.y})"><circle class="wire-handle-hit" r="14" /><circle class="wire-edit-handle wire-waypoint-dot" r="5.5" /></g>`
+  ).join('');
+  const startHandle = `<g class="wire-end-handle" data-wire-id="${wire.id}" data-wire-end="start" transform="translate(${from.x} ${from.y})"><circle class="wire-handle-hit" r="14" /><circle class="wire-edit-handle wire-end-dot" r="6" /></g>`;
+  const endHandle = `<g class="wire-end-handle" data-wire-id="${wire.id}" data-wire-end="end" transform="translate(${to.x} ${to.y})"><circle class="wire-handle-hit" r="14" /><circle class="wire-edit-handle wire-end-dot" r="6" /></g>`;
+  return `${segmentHits}${waypointHandles}${startHandle}${endHandle}`;
+}
+
+function derivedJunctionPoints(): Point[] {
+  const routes = state.wires.map((wire) => {
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
+    return from && to ? orthogonalRoute(from, to, wire.waypoints) : [];
+  });
+  const candidates = [
+    ...state.junctions.map((junction) => ({ x: junction.x, y: junction.y })),
+    ...routes.flat(),
+  ];
+  for (let a = 0; a < routes.length; a++) {
+    for (let b = a + 1; b < routes.length; b++) {
+      for (let ai = 1; ai < routes[a].length; ai++) {
+        for (let bi = 1; bi < routes[b].length; bi++) {
+          const aa = routes[a][ai - 1];
+          const ab = routes[a][ai];
+          const ba = routes[b][bi - 1];
+          const bb = routes[b][bi];
+          const horizontalA = Math.abs(aa.y - ab.y) <= 1;
+          const horizontalB = Math.abs(ba.y - bb.y) <= 1;
+          if (horizontalA !== horizontalB) {
+            const horizontal = horizontalA ? { a: aa, b: ab } : { a: ba, b: bb };
+            const vertical = horizontalA ? { a: ba, b: bb } : { a: aa, b: ab };
+            const x = vertical.a.x;
+            const y = horizontal.a.y;
+            if (x >= Math.min(horizontal.a.x, horizontal.b.x) - 1
+              && x <= Math.max(horizontal.a.x, horizontal.b.x) + 1
+              && y >= Math.min(vertical.a.y, vertical.b.y) - 1
+              && y <= Math.max(vertical.a.y, vertical.b.y) + 1) candidates.push({ x, y });
+          }
+        }
+      }
+    }
+  }
+  const pointOnSegment = (point: Point, a: Point, b: Point): boolean =>
+    (Math.abs(a.y - b.y) <= 1
+      && Math.abs(point.y - a.y) <= 1
+      && point.x >= Math.min(a.x, b.x) - 1
+      && point.x <= Math.max(a.x, b.x) + 1)
+    || (Math.abs(a.x - b.x) <= 1
+      && Math.abs(point.x - a.x) <= 1
+      && point.y >= Math.min(a.y, b.y) - 1
+      && point.y <= Math.max(a.y, b.y) + 1);
+  const unique = new Map<string, Point>();
+  for (const candidate of candidates) unique.set(pointKey(candidate.x, candidate.y), candidate);
+  return [...unique.values()].filter((candidate) => {
+    let incidences = 0;
+    for (const route of routes) {
+      for (let index = 1; index < route.length; index++) {
+        if (pointOnSegment(candidate, route[index - 1], route[index])) incidences++;
+      }
+    }
+    return incidences >= 3;
+  });
+}
+
 function renderCircuitLayer(): string {
   const analysis = getAnalysis();
+  const isWireSelected = (wireId: string): boolean => state.selectedWireIds.has(wireId) || state.selectedWireId === wireId;
   const wireMarkup = state.wires.map((wire) => {
-    const from = endpointPoint(wire.from);
-    const to = endpointPoint(wire.to);
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
     if (!from || !to) return '';
-    const selected = state.selectedWireId === wire.id ? ' selected' : '';
-    const path = makeWirePath(from, to, wire.points);
-    return `<g class="wire-segment${selected}" data-wire-id="${wire.id}" tabindex="0" role="button" aria-label="Fio conectado; selecione para remover"><path class="wire-hit" d="${path}" /><path class="wire-path" d="${path}" /></g>`;
+    const selected = isWireSelected(wire.id);
+    const route = orthogonalRoute(from, to, wire.waypoints);
+    return `<g class="wire-group${selected ? ' selected' : ''}" data-wire-id="${wire.id}" tabindex="0" role="button" aria-label="Fio conectado; selecione para editar">${wireSegmentsMarkup(wire, route, selected)}</g>`;
   }).join('');
-  const junctionMarkup = state.junctions.map((junction) => `<circle class="junction-node" cx="${junction.x}" cy="${junction.y}" r="4.5" aria-label="Nó elétrico" />`).join('');
+  const junctionMarkup = derivedJunctionPoints()
+    .map((junction) => `<circle class="junction-node junction-dot" cx="${junction.x}" cy="${junction.y}" r="4" aria-label="Nó elétrico" />`).join('');
   const preview = state.wireDraft
-    ? `<path class="wire-preview" d="${makeWirePath(endpointPoint(state.wireDraft.from) ?? state.wireDraft.cursor, state.wireDraft.cursor, state.wireDraft.points)}" />`
+    ? `<path class="wire-preview" d="${makeWirePreviewPath(wireEndPoint(state.wireDraft.from) ?? state.wireDraft.cursor, state.wireDraft.cursor, state.wireDraft.points, state.wireDraft.bend)}" />`
+    : '';
+  const snapRing = state.snapTarget
+    ? `<circle id="snap-target-ring" class="snap-target-ring" cx="${state.snapTarget.point.x}" cy="${state.snapTarget.point.y}" r="11" />`
     : '';
   const emptyHint = state.components.length === 0
     ? `<g class="canvas-empty-hint" aria-hidden="true" pointer-events="none"><text x="${WIDTH / 2}" y="${HEIGHT / 2 - 7}">Selecione Fonte ou Resistor na barra acima</text><text x="${WIDTH / 2}" y="${HEIGHT / 2 + 13}">e clique na grade para montar seu circuito</text></g>`
     : '';
-  return `${wireMarkup}${junctionMarkup}${preview}${emptyHint}${state.components.map((component) => componentMarkup(component, analysis)).join('')}`;
+  const handlesOverlay = state.wires
+    .filter((wire) => isWireSelected(wire.id))
+    .map((wire) => {
+      const from = wireEndPoint(wire.from);
+      const to = wireEndPoint(wire.to);
+      if (!from || !to) return '';
+      const route = orthogonalRoute(from, to, wire.waypoints);
+      return `<g class="wire-handles-layer" data-wire-handles="${wire.id}">${wireHandlesMarkup(wire, route)}</g>`;
+    })
+    .join('');
+  const marqueeMarkup = state.marquee
+    ? (() => {
+      const rect = rectForPoints(state.marquee.start, state.marquee.current);
+      return `<rect id="selection-marquee" class="selection-marquee marquee-rect" x="${rect.x}" y="${rect.y}" width="${rect.width}" height="${rect.height}" />`;
+    })()
+    : '';
+  return `${wireMarkup}${junctionMarkup}${emptyHint}${state.components.map((component) => componentMarkup(component, analysis)).join('')}${preview}${snapRing}${handlesOverlay}${marqueeMarkup}`;
 }
 
 function renderInspector(): void {
@@ -566,11 +850,11 @@ function renderInspector(): void {
   const analysis = getAnalysis();
   const reading = analysis.readings.get(component.id);
   const properties = component.type === 'resistor'
-    ? `<label class="property-field"><span>Resistência</span><span class="input-with-unit"><input type="number" min="1" max="1000000" step="100" value="${component.value}" data-property="value" aria-label="Valor da resistência" /><span>Ω</span></span></label>
+    ? `<label class="property-field"><span>Resistência</span><span class="input-with-unit"><input type="number" min="100" max="1000000" step="100" value="${component.value}" data-property="value" aria-label="Valor da resistência" /><span>Ω</span></span></label>
       <div class="measurement"><span>Tensão no resistor</span><strong>${reading ? `${formatNumber(reading.voltage)} V` : 'sem malha energizada'}</strong></div>
       <div class="measurement"><span>Corrente</span><strong>${reading ? `${formatCurrent(Math.abs(reading.current))} ${reading.current >= 0 ? 'a → b' : 'b → a'}` : '—'}</strong></div>`
     : component.type === 'battery'
-      ? `<label class="property-field"><span>Tensão da fonte</span><span class="input-with-unit"><input type="number" min="0.1" max="24" step="0.5" value="${component.value}" data-property="value" aria-label="Tensão da fonte" /><span>V</span></span></label>
+      ? `<label class="property-field"><span>Tensão da fonte</span><span class="input-with-unit"><input type="number" min="0.5" max="24" step="0.5" value="${component.value}" data-property="value" aria-label="Tensão da fonte" /><span>V</span></span></label>
         <div class="measurement"><span>Corrente fornecida</span><strong>${analysis.batteryCurrents.has(component.id) ? `${formatCurrent(Math.abs(analysis.batteryCurrents.get(component.id) ?? 0))}` : '—'}</strong></div>`
       : `<div class="measurement"><span>Estado da chave</span><strong>${component.closed ? 'Fechada · conduz' : 'Aberta · interrompe'}</strong></div>
         <button class="secondary-button inspector-action" type="button" data-command="toggle-switch">${component.closed ? 'Abrir chave' : 'Fechar chave'}</button>`;
@@ -707,25 +991,20 @@ function updateWirePreviewElement(): void {
     preview.classList.add('wire-preview');
     layer.append(preview);
   }
-  const start = endpointPoint(state.wireDraft.from);
-  if (start) preview.setAttribute('d', makeWirePath(start, state.wireDraft.cursor, state.wireDraft.points));
+  const start = wireEndPoint(state.wireDraft.from);
+  if (start) preview.setAttribute('d', makeWirePreviewPath(start, state.wireDraft.cursor, state.wireDraft.points, state.wireDraft.bend));
 }
 
 function removeWirePreviewElement(): void {
   document.querySelector('#circuit-layer .wire-preview')?.remove();
+  document.querySelector('#snap-target-ring')?.remove();
 }
 
 function updateDraggedComponent(component: Component): void {
   const group = document.querySelector<SVGGElement>(`[data-component-id="${component.id}"]`);
   group?.setAttribute('transform', `translate(${component.x} ${component.y})`);
   for (const wire of state.wires) {
-    const from = endpointPoint(wire.from);
-    const to = endpointPoint(wire.to);
-    const wireGroup = document.querySelector<SVGGElement>(`[data-wire-id="${wire.id}"]`);
-    if (from && to && wireGroup) {
-      const path = makeWirePath(from, to, wire.points);
-      wireGroup.querySelectorAll<SVGPathElement>('path').forEach((item) => item.setAttribute('d', path));
-    }
+    updateWireGeometry(wire);
   }
 }
 
@@ -786,12 +1065,14 @@ function refreshExplorationMissions(): void {
 }
 
 function pruneJunctions(): void {
-  const connected = new Set<string>();
-  state.wires.forEach((wire) => {
-    connected.add(wire.from);
-    connected.add(wire.to);
+  state.junctions = state.junctions.filter((junction) => {
+    let touches = 0;
+    for (const wire of state.wires) {
+      if (wire.from.kind === 'point' && Math.hypot(wire.from.x - junction.x, wire.from.y - junction.y) <= 2) touches++;
+      if (wire.to.kind === 'point' && Math.hypot(wire.to.x - junction.x, wire.to.y - junction.y) <= 2) touches++;
+    }
+    return touches >= 2;
   });
-  state.junctions = state.junctions.filter((junction) => connected.has(junction.id));
 }
 
 function renderLessonDiagram(topicId: TopicId): string {
@@ -868,6 +1149,7 @@ function renderEditor(compact = false, heading?: string): string {
           </svg>
         </div>
       </div>
+      <div id="circuit-context-menu" class="context-menu" role="menu" aria-label="Ações rápidas" hidden></div>
       <aside class="editor-support idle-inspector" aria-label="Propriedades e medições">
         <div id="component-inspector" class="component-inspector is-idle"><p class="inspector-idle-message"><span aria-hidden="true">↖</span> Selecione um componente para editar suas propriedades.</p></div>
         <div class="analysis-panel"><div class="analysis-heading"><div><span class="results-dot"></span><strong>ANÁLISE DO CIRCUITO</strong></div><span>modelo ideal · CC</span></div><div id="analysis-output">${renderAnalysisMarkup()}</div></div>
@@ -1099,27 +1381,388 @@ function updateMessage(message: string): void {
 function canvasPoint(event: PointerEvent | MouseEvent): Point {
   const canvas = document.querySelector<SVGSVGElement>('#circuit-canvas');
   if (!canvas) return { x: 0, y: 0 };
-  const rect = canvas.getBoundingClientRect();
-  return {
-    x: ((event.clientX - rect.left) / rect.width) * WIDTH,
-    y: ((event.clientY - rect.top) / rect.height) * HEIGHT,
+  const ctm = canvas.getScreenCTM();
+  if (!ctm) return { x: 0, y: 0 };
+  const pt = canvas.createSVGPoint();
+  pt.x = event.clientX;
+  pt.y = event.clientY;
+  const svgPt = pt.matrixTransform(ctm.inverse());
+  return { x: svgPt.x, y: svgPt.y };
+}
+
+function rectForPoints(a: Point, b: Point): { x: number; y: number; width: number; height: number } {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y) };
+}
+
+function updateMarqueeElement(): void {
+  const layer = document.querySelector<SVGGElement>('#circuit-layer');
+  if (!layer || !state.marquee) return;
+  let marqueeElement = layer.querySelector<SVGRectElement>('#selection-marquee');
+  if (!marqueeElement) {
+    marqueeElement = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    marqueeElement.id = 'selection-marquee';
+    marqueeElement.classList.add('selection-marquee', 'marquee-rect');
+    layer.append(marqueeElement);
+  }
+  const rect = rectForPoints(state.marquee.start, state.marquee.current);
+  marqueeElement.removeAttribute('hidden');
+  marqueeElement.removeAttribute('display');
+  marqueeElement.setAttribute('x', String(rect.x));
+  marqueeElement.setAttribute('y', String(rect.y));
+  marqueeElement.setAttribute('width', String(rect.width));
+  marqueeElement.setAttribute('height', String(rect.height));
+}
+
+function clearMarquee(): void {
+  state.marquee = null;
+  document.querySelectorAll<SVGRectElement>('#selection-marquee, .marquee-rect').forEach((element) => {
+    element.setAttribute('display', 'none');
+    element.setAttribute('width', '0');
+    element.setAttribute('height', '0');
+    element.setAttribute('hidden', '');
+    element.remove();
+  });
+}
+
+function normalizeComponentValue(component: Component, rawValue: number): number {
+  if (component.type === 'battery') {
+    const clamped = Math.max(0.5, Math.min(24, rawValue));
+    return Number(clamped.toFixed(1));
+  }
+  return Math.max(100, Math.min(1000000, rawValue));
+}
+
+function pointInRect(point: Point, rect: { x: number; y: number; width: number; height: number }): boolean {
+  return point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
+}
+
+function segmentIntersectsRect(from: Point, to: Point, rect: { x: number; y: number; width: number; height: number }): boolean {
+  if (pointInRect(from, rect) || pointInRect(to, rect)) return true;
+  const left = rect.x;
+  const right = rect.x + rect.width;
+  const top = rect.y;
+  const bottom = rect.y + rect.height;
+  if (from.x === to.x) return from.x >= left && from.x <= right && Math.max(from.y, to.y) >= top && Math.min(from.y, to.y) <= bottom;
+  if (from.y === to.y) return from.y >= top && from.y <= bottom && Math.max(from.x, to.x) >= left && Math.min(from.x, to.x) <= right;
+  return false;
+}
+
+function updateWireGeometry(wire: Wire, routeOverride?: Point[]): void {
+  const from = routeOverride?.[0] ?? wireEndPoint(wire.from);
+  const to = routeOverride?.[routeOverride.length - 1] ?? wireEndPoint(wire.to);
+  if (!from || !to) return;
+  const route = routeOverride ?? orthogonalRoute(from, to, wire.waypoints);
+  const selected = state.selectedWireIds.has(wire.id) || state.selectedWireId === wire.id;
+  const group = document.querySelector<SVGGElement>(`#circuit-layer [data-wire-id="${wire.id}"]`);
+  if (group) group.innerHTML = wireSegmentsMarkup(wire, route, selected);
+  const handlesGroup = document.querySelector<SVGGElement>(`#circuit-layer [data-wire-handles="${wire.id}"]`);
+  if (handlesGroup) handlesGroup.innerHTML = wireHandlesMarkup(wire, route);
+}
+
+function findSnapTarget(point: Point, excludeWireId?: string, excludeEnd?: WireEnd): SnapTarget | null {
+  let nearest: { target: SnapTarget; distance: number } | null = null;
+  const consider = (target: SnapTarget): void => {
+    if (excludeEnd && wireEndEquals(target.end, excludeEnd)) return;
+    const distance = Math.hypot(point.x - target.point.x, point.y - target.point.y);
+    if (distance <= SNAP_RADIUS && (!nearest || distance < nearest.distance)) {
+      nearest = { target, distance };
+    }
   };
+  for (const component of state.components) {
+    for (const side of ['a', 'b'] as const) {
+      const tid = terminalId(component.id, side);
+      consider({
+        end: { kind: 'terminal', componentId: component.id, side },
+        point: terminalPoint(component, side),
+        terminalId: tid,
+      });
+    }
+  }
+  for (const junction of state.junctions) {
+    consider({ end: { kind: 'point', x: junction.x, y: junction.y }, point: { x: junction.x, y: junction.y } });
+  }
+  for (const wire of state.wires) {
+    if (wire.id === excludeWireId) continue;
+    if (wire.from.kind === 'point') consider({ end: { ...wire.from }, point: { x: wire.from.x, y: wire.from.y }, wireId: wire.id });
+    if (wire.to.kind === 'point') consider({ end: { ...wire.to }, point: { x: wire.to.x, y: wire.to.y }, wireId: wire.id });
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
+    if (!from || !to) continue;
+    const route = orthogonalRoute(from, to, wire.waypoints);
+    for (const routePoint of route) {
+      consider({ end: { kind: 'point', x: routePoint.x, y: routePoint.y }, point: routePoint, wireId: wire.id });
+    }
+    for (let index = 1; index < route.length; index++) {
+      const projection = projectToSegment(point, route[index - 1], route[index]);
+      if (projection.distance > SNAP_RADIUS) continue;
+      const a = route[index - 1];
+      const b = route[index];
+      let snapped: Point;
+      if (Math.abs(a.y - b.y) <= 1) {
+        snapped = { x: snap(projection.point.x), y: a.y };
+        if (snapped.x < Math.min(a.x, b.x) || snapped.x > Math.max(a.x, b.x)) continue;
+      } else {
+        snapped = { x: a.x, y: snap(projection.point.y) };
+        if (snapped.y < Math.min(a.y, b.y) || snapped.y > Math.max(a.y, b.y)) continue;
+      }
+      consider({ end: { kind: 'point', x: snapped.x, y: snapped.y }, point: snapped, wireId: wire.id });
+    }
+  }
+  return nearest ? (nearest as { target: SnapTarget }).target : null;
+}
+
+function findWireSegmentTarget(point: Point, excludeWireId?: string): { wireId: string; point: Point } | null {
+  let best: { wireId: string; point: Point; distance: number } | null = null;
+  for (const wire of state.wires) {
+    if (wire.id === excludeWireId) continue;
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
+    if (!from || !to) continue;
+    const route = orthogonalRoute(from, to, wire.waypoints);
+    for (let i = 1; i < route.length; i++) {
+      const projection = projectToSegment(point, route[i - 1], route[i]);
+      if (projection.distance <= SNAP_RADIUS && (!best || projection.distance < best.distance)) {
+        best = { wireId: wire.id, point: projection.point, distance: projection.distance };
+      }
+    }
+  }
+  return best ? { wireId: best.wireId, point: best.point } : null;
+}
+
+function isFreeWireEndpoint(wireId: string, end: 'start' | 'end'): boolean {
+  const wire = state.wires.find((item) => item.id === wireId);
+  if (!wire) return false;
+  const endpoint = end === 'start' ? wire.from : wire.to;
+  if (endpoint.kind !== 'point') return false;
+  const matches = state.wires.filter((item) => {
+    if (item.id === wireId) return false;
+    return (item.from.kind === 'point' && Math.hypot(item.from.x - endpoint.x, item.from.y - endpoint.y) <= 1)
+      || (item.to.kind === 'point' && Math.hypot(item.to.x - endpoint.x, item.to.y - endpoint.y) <= 1);
+  }).length;
+  return matches === 0;
+}
+
+function updateSnapIndicator(target: SnapTarget | null): void {
+  const layer = document.querySelector<SVGGElement>('#circuit-layer');
+  if (!layer) return;
+  layer.querySelectorAll('.terminal.snap-target').forEach((el) => el.classList.remove('snap-target'));
+  if (!target) {
+    layer.querySelector('#snap-target-ring')?.remove();
+    return;
+  }
+  if (target.terminalId) {
+    layer.querySelector<SVGGElement>(`[data-terminal="${target.terminalId}"]`)?.classList.add('snap-target');
+  }
+  let ring = layer.querySelector<SVGCircleElement>('#snap-target-ring');
+  if (!ring) {
+    ring = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    ring.id = 'snap-target-ring';
+    ring.classList.add('snap-target-ring');
+    ring.setAttribute('r', '11');
+    layer.append(ring);
+  }
+  ring.setAttribute('cx', String(target.point.x));
+  ring.setAttribute('cy', String(target.point.y));
+  ring.classList.toggle('is-branch', Boolean(target.wireId));
+}
+
+function computeEditedWireRoute(edit: WireEdit, point: Point, snapToGrid: boolean): { route: Point[]; waypoints: Point[] } {
+  const wire = state.wires.find((item) => item.id === edit.wireId);
+  const from = wire ? wireEndPoint(wire.from) : edit.origRoute[0];
+  const to = wire ? wireEndPoint(wire.to) : edit.origRoute[edit.origRoute.length - 1];
+  const pos = snapToGrid ? { x: snap(point.x), y: snap(point.y) } : { x: point.x, y: point.y };
+  if (!from || !to) return { route: [...edit.origRoute], waypoints: [] };
+
+  if (edit.kind === 'vertex') {
+    const nextRoute = edit.origRoute.map((item) => ({ ...item }));
+    const origPrev = edit.origRoute[edit.index - 1];
+    const origCurr = edit.origRoute[edit.index];
+    const origNext = edit.origRoute[edit.index + 1];
+    if (!origPrev || !origCurr || !origNext) return { route: nextRoute, waypoints: nextRoute.slice(1, -1) };
+    const prevWasHorizontal = Math.abs(origPrev.y - origCurr.y) < 1;
+    const nextWasHorizontal = Math.abs(origNext.y - origCurr.y) < 1;
+    nextRoute[edit.index].x = pos.x;
+    nextRoute[edit.index].y = pos.y;
+    if (edit.index - 1 > 0) {
+      if (prevWasHorizontal) nextRoute[edit.index - 1].y = pos.y;
+      else nextRoute[edit.index - 1].x = pos.x;
+    }
+    if (edit.index + 1 < nextRoute.length - 1) {
+      if (nextWasHorizontal) nextRoute[edit.index + 1].y = pos.y;
+      else nextRoute[edit.index + 1].x = pos.x;
+    }
+    const route = orthogonalRoute(from, to, nextRoute.slice(1, -1));
+    const waypoints = snapToGrid ? simplifyOrthogonalPoints(route).slice(1, -1) : route.slice(1, -1);
+    return { route, waypoints };
+  }
+
+  const nextRoute = edit.origRoute.map((item) => ({ ...item }));
+  const waypoints: Point[] = [];
+  if (edit.horizontal) {
+    if (edit.index === 0) waypoints.push({ x: from.x, y: pos.y });
+    for (let i = 1; i < nextRoute.length - 1; i++) {
+      const pt = { ...nextRoute[i] };
+      if (i === edit.index || i === edit.index + 1) pt.y = pos.y;
+      waypoints.push(pt);
+    }
+    if (edit.index + 1 === nextRoute.length - 1) waypoints.push({ x: to.x, y: pos.y });
+  } else {
+    if (edit.index === 0) waypoints.push({ x: pos.x, y: from.y });
+    for (let i = 1; i < nextRoute.length - 1; i++) {
+      const pt = { ...nextRoute[i] };
+      if (i === edit.index || i === edit.index + 1) pt.x = pos.x;
+      waypoints.push(pt);
+    }
+    if (edit.index + 1 === nextRoute.length - 1) waypoints.push({ x: pos.x, y: to.y });
+  }
+  const route = orthogonalRoute(from, to, waypoints);
+  return { route, waypoints: snapToGrid ? simplifyOrthogonalPoints(route).slice(1, -1) : route.slice(1, -1) };
+}
+
+function closeContextMenu(): void {
+  const menu = document.querySelector<HTMLDivElement>('#circuit-context-menu');
+  if (menu) menu.hidden = true;
+}
+
+function positionContextMenu(menu: HTMLDivElement, clientX: number, clientY: number): void {
+  menu.hidden = false;
+  const margin = 8;
+  const left = Math.min(clientX, window.innerWidth - menu.offsetWidth - margin);
+  const top = Math.min(clientY, window.innerHeight - menu.offsetHeight - margin);
+  menu.style.left = `${Math.max(margin, left)}px`;
+  menu.style.top = `${Math.max(margin, top)}px`;
+  menu.querySelector<HTMLElement>('button, input')?.focus({ preventScroll: true });
+}
+
+function showContextMenu(target: 'component' | 'wire', id: string, clientX: number, clientY: number): void {
+  const menu = document.querySelector<HTMLDivElement>('#circuit-context-menu');
+  if (!menu) return;
+  menu.dataset.target = target;
+  menu.dataset.id = id;
+  if (target === 'wire') {
+    state.selectedId = null;
+    state.selectedWireId = id;
+    if (!state.selectedWireIds.has(id)) {
+      state.selectedIds.clear();
+      state.selectedWireIds.clear();
+      state.selectedWireIds.add(id);
+    }
+    renderInspector();
+    renderCanvasContents();
+    menu.innerHTML = `
+      <button type="button" role="menuitem" data-context-action="add-wire-corner">Adicionar canto</button>
+      <button type="button" role="menuitem" data-context-action="reset-wire">Redefinir traçado automático</button>
+      <button type="button" role="menuitem" data-context-action="remove-wire">Remover fio</button>`;
+  } else {
+    const component = state.components.find((item) => item.id === id);
+    if (!component) return;
+    if (!state.selectedIds.has(id) || state.selectedId !== id) {
+      state.selectedIds.clear();
+      state.selectedWireIds.clear();
+      state.selectedIds.add(id);
+      state.selectedId = id;
+      state.selectedWireId = null;
+      renderInspector();
+      renderCanvasContents();
+    }
+    const unit = component.type === 'battery' ? 'V' : component.type === 'resistor' ? 'Ω' : '';
+    const property = component.type !== 'switch'
+      ? `<div class="context-menu-value"><label><span>${component.type === 'battery' ? 'Tensão' : 'Resistência'} (${unit})</span><input type="number" min="${component.type === 'battery' ? '0.5' : '100'}" max="${component.type === 'battery' ? '24' : '1000000'}" step="${component.type === 'battery' ? '0.5' : '100'}" value="${component.value}" data-context-property /></label><button type="button" class="context-apply-button" data-context-action="apply-value">Aplicar</button></div>`
+      : '';
+    menu.innerHTML = `${property}${component.type === 'switch' ? '<button type="button" role="menuitem" data-context-action="toggle-switch">Abrir / Fechar chave</button>' : ''}
+      <button type="button" role="menuitem" data-context-action="rotate">Girar 90°</button>
+      <button type="button" role="menuitem" data-context-action="duplicate">Duplicar</button>
+      <button type="button" role="menuitem" data-context-action="remove-component">Remover</button>`;
+  }
+  positionContextMenu(menu, clientX, clientY);
+}
+
+function commitWireEdit(wireEdit: WireEdit, point: Point, cancelled = false): void {
+  const wire = state.wires.find((item) => item.id === wireEdit.wireId);
+  state.snapTarget = null;
+  updateSnapIndicator(null);
+  if (!wire) return;
+
+  if (wireEdit.kind === 'endpoint') {
+    const otherEnd = wireEdit.endpoint === 'start' ? wire.to : wire.from;
+    const setEnd = (end: WireEnd): void => {
+      if (wireEdit.endpoint === 'start') wire.from = end;
+      else wire.to = end;
+    };
+    if (cancelled) {
+      setEnd({ kind: 'point', x: snap(point.x), y: snap(point.y) });
+    } else {
+      const target = findSnapTarget(point, wire.id, otherEnd);
+      if (target) {
+        const duplicate = state.wires.some((item) => item.id !== wire.id && (
+          (wireEndEquals(item.from, target.end) && wireEndEquals(item.to, otherEnd))
+          || (wireEndEquals(item.to, target.end) && wireEndEquals(item.from, otherEnd))
+        ));
+        if (duplicate) {
+          setEnd({ kind: 'point', x: snap(point.x), y: snap(point.y) });
+          updateMessage('Esses pontos já estão conectados por outro fio.');
+        } else {
+          setEnd(target.end);
+          updateMessage('Ponta do fio reconectada. Análise atualizada.');
+        }
+      } else {
+        const wireHit = findWireSegmentTarget(point, wire.id);
+        if (wireHit) {
+          const junctionEnd = splitWireAtPoint(wireHit.wireId, point);
+          if (junctionEnd) {
+            setEnd(junctionEnd);
+            updateMessage('Fio conectado a outro trecho de fio.');
+          } else {
+            setEnd({ kind: 'point', x: snap(point.x), y: snap(point.y) });
+          }
+        } else {
+          setEnd({
+            kind: 'point',
+            x: Math.min(WIDTH - GRID, Math.max(GRID, snap(point.x))),
+            y: Math.min(HEIGHT - GRID, Math.max(GRID, snap(point.y))),
+          });
+          updateMessage('Ponta do fio deixada livre na grade.');
+        }
+      }
+    }
+    const from = wireEndPoint(wire.from);
+    const to = wireEndPoint(wire.to);
+    if (from && to) wire.waypoints = simplifyOrthogonalPoints(orthogonalRoute(from, to, wire.waypoints)).slice(1, -1);
+  } else if (!cancelled) {
+    const { waypoints } = computeEditedWireRoute(wireEdit, point, true);
+    wire.waypoints = waypoints;
+    updateMessage('Traçado do fio atualizado.');
+  } else {
+    wire.waypoints = wireEdit.origRoute.slice(1, -1);
+  }
+
+  pruneJunctions();
+  renderInspectorAndAnalysis();
 }
 
 function deleteSelected(): void {
-  if (!state.selectedId) return;
-  const id = state.selectedId;
-  state.wires = state.wires.filter((wire) => !wire.from.startsWith(`${id}:`) && !wire.to.startsWith(`${id}:`));
-  state.components = state.components.filter((component) => component.id !== id);
+  const componentIds = state.selectedIds.size > 0 ? [...state.selectedIds] : state.selectedId ? [state.selectedId] : [];
+  const wireIds = state.selectedWireIds.size > 0 ? [...state.selectedWireIds] : state.selectedWireId ? [state.selectedWireId] : [];
+  if (componentIds.length === 0 && wireIds.length === 0) return;
+  const componentSet = new Set(componentIds);
+  state.wires = state.wires.filter((wire) =>
+    !wireIds.includes(wire.id)
+    && !((wire.from.kind === 'terminal' && componentSet.has(wire.from.componentId))
+      || (wire.to.kind === 'terminal' && componentSet.has(wire.to.componentId))));
+  state.components = state.components.filter((component) => !componentSet.has(component.id));
+  state.selectedIds.clear();
+  state.selectedWireIds.clear();
   pruneJunctions();
   state.selectedId = null;
+  state.selectedWireId = null;
   state.pendingTerminal = null;
-  updateMessage('Componente removido. Os fios ligados a ele também foram retirados.');
+  updateMessage(componentIds.length > 0 ? 'Itens selecionados removidos.' : 'Fios selecionados removidos.');
   renderInspectorAndAnalysis();
 }
 
 function rotateSelected(): void {
-  if (state.selectedId) rotateComponent(state.selectedId);
+  const ids = state.selectedIds.size > 0 ? [...state.selectedIds] : state.selectedId ? [state.selectedId] : [];
+  ids.forEach(rotateComponent);
 }
 
 function rotateComponent(id: string): void {
@@ -1135,29 +1778,40 @@ function applyPreset(topicId: TopicId): void {
   const resistor = (id: string, x: number, y: number, orientation: 'h' | 'v' = 'h'): Component => ({ id, type: 'resistor', x, y, orientation, value: 1000 });
   const components: Component[] = [battery];
   const wires: Wire[] = [];
-  const connect = (id: string, from: string, to: string): void => { wires.push({ id, from, to, points: [] }); };
+  const connect = (id: string, fromComp: string, fromSide: Side, toComp: string, toSide: Side): void => {
+    wires.push({
+      id,
+      from: { kind: 'terminal', componentId: fromComp, side: fromSide },
+      to: { kind: 'terminal', componentId: toComp, side: toSide },
+      waypoints: [],
+    });
+  };
   if (topicId === 'ohm') {
     components.push(resistor('resistor-1', 384, 216));
-    connect('wire-1', terminalId(battery.id, 'a'), terminalId('resistor-1', 'a'));
-    connect('wire-2', terminalId('resistor-1', 'b'), terminalId(battery.id, 'b'));
+    connect('wire-1', battery.id, 'a', 'resistor-1', 'a');
+    connect('wire-2', 'resistor-1', 'b', battery.id, 'b');
   } else if (topicId === 'series') {
     components.push(resistor('resistor-1', 336, 216), resistor('resistor-2', 480, 216));
-    connect('wire-1', terminalId(battery.id, 'a'), terminalId('resistor-1', 'a'));
-    connect('wire-2', terminalId('resistor-1', 'b'), terminalId('resistor-2', 'a'));
-    connect('wire-3', terminalId('resistor-2', 'b'), terminalId(battery.id, 'b'));
+    connect('wire-1', battery.id, 'a', 'resistor-1', 'a');
+    connect('wire-2', 'resistor-1', 'b', 'resistor-2', 'a');
+    connect('wire-3', 'resistor-2', 'b', battery.id, 'b');
   } else {
     components.push(resistor('resistor-1', 336, 144, 'v'), resistor('resistor-2', 480, 144, 'v'));
-    connect('wire-1', terminalId(battery.id, 'a'), terminalId('resistor-1', 'a'));
-    connect('wire-2', terminalId('resistor-1', 'a'), terminalId('resistor-2', 'a'));
-    connect('wire-3', terminalId(battery.id, 'b'), terminalId('resistor-1', 'b'));
-    connect('wire-4', terminalId('resistor-1', 'b'), terminalId('resistor-2', 'b'));
+    connect('wire-1', battery.id, 'a', 'resistor-1', 'a');
+    connect('wire-2', 'resistor-1', 'a', 'resistor-2', 'a');
+    connect('wire-3', battery.id, 'b', 'resistor-1', 'b');
+    connect('wire-4', 'resistor-1', 'b', 'resistor-2', 'b');
   }
   state.components = components;
   state.wires = wires;
   state.junctions = [];
   state.wireDraft = null;
+  state.wireEdit = null;
+  state.snapTarget = null;
   state.selectedId = null;
   state.selectedWireId = null;
+  state.selectedIds.clear();
+  state.selectedWireIds.clear();
   state.pendingTerminal = null;
   const wireNumbers = wires.map((wire) => Number(wire.id.slice('wire-'.length))).filter(Number.isFinite);
   state.nextId = Math.max(0, ...wireNumbers) + 1;
@@ -1168,12 +1822,17 @@ function applyPreset(topicId: TopicId): void {
 }
 
 function resetCircuitModel(): void {
+  clearMarquee();
   state.components = [];
   state.wires = [];
   state.junctions = [];
   state.wireDraft = null;
+  state.wireEdit = null;
+  state.snapTarget = null;
   state.selectedId = null;
   state.selectedWireId = null;
+  state.selectedIds.clear();
+  state.selectedWireIds.clear();
   state.pendingTerminal = null;
   state.tool = 'select';
   state.nextId = 1;
@@ -1186,6 +1845,121 @@ function clearCircuit(): void {
 }
 
 function bindEvents(): void {
+  const contextMenu = document.querySelector<HTMLDivElement>('#circuit-context-menu');
+  if (contextMenu) {
+    const applyContextValue = (normalizeInput: boolean): boolean => {
+      if (contextMenu.dataset.target !== 'component') return false;
+      const component = state.components.find((item) => item.id === contextMenu.dataset.id);
+      const input = contextMenu.querySelector<HTMLInputElement>('[data-context-property]');
+      if (!component || !input) return false;
+      const rawValue = Number(input.value);
+      if (!Number.isFinite(rawValue) || rawValue <= 0) {
+        updateMessage('Informe um valor maior que zero para continuar a simulação.');
+        return false;
+      }
+      component.value = normalizeComponentValue(component, rawValue);
+      if (normalizeInput) input.value = String(component.value);
+      renderCanvasContents();
+      renderAnalysis();
+      renderInspector();
+      return true;
+    };
+    contextMenu.addEventListener('pointerdown', (event) => {
+      event.stopPropagation();
+    });
+    contextMenu.addEventListener('input', (event) => {
+      if (!(event.target instanceof HTMLInputElement) || !event.target.hasAttribute('data-context-property')) return;
+      applyContextValue(false);
+    });
+    contextMenu.addEventListener('change', (event) => {
+      if (!(event.target instanceof HTMLInputElement) || !event.target.hasAttribute('data-context-property')) return;
+      applyContextValue(true);
+    });
+    contextMenu.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && event.target instanceof HTMLInputElement && event.target.hasAttribute('data-context-property')) {
+        event.preventDefault();
+        if (applyContextValue(true)) closeContextMenu();
+      }
+    });
+    contextMenu.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!(event.target instanceof Element)) return;
+      const button = event.target.closest<HTMLButtonElement>('[data-context-action]');
+      if (!button) return;
+      const action = button.dataset.contextAction;
+      const id = contextMenu.dataset.id;
+      if (!id) return;
+      if (contextMenu.dataset.target === 'component') {
+        const component = state.components.find((item) => item.id === id);
+        if (!component) return;
+        if (action === 'apply-value') {
+          if (applyContextValue(true)) closeContextMenu();
+          return;
+        }
+        if (action === 'rotate') rotateComponent(id);
+        if (action === 'toggle-switch' && component.type === 'switch') {
+          component.closed = !component.closed;
+          updateMessage(`${componentName(component)} ${component.closed ? 'fechada' : 'aberta'}. A análise foi atualizada.`);
+          renderInspectorAndAnalysis();
+        }
+        if (action === 'duplicate') {
+          const copy: Component = { ...component, id: `component-${state.nextId++}`, x: Math.min(WIDTH - GRID, component.x + GRID), y: Math.min(HEIGHT - GRID, component.y + GRID) };
+          state.components.push(copy);
+          state.selectedIds.clear();
+          state.selectedWireIds.clear();
+          state.selectedIds.add(copy.id);
+          state.selectedId = copy.id;
+          state.selectedWireId = null;
+          updateMessage(`${componentName(copy)} duplicado.`);
+          renderInspectorAndAnalysis();
+        }
+        if (action === 'remove-component') {
+          state.components = state.components.filter((item) => item.id !== id);
+          state.wires = state.wires.filter((wire) =>
+            !(wire.from.kind === 'terminal' && wire.from.componentId === id)
+            && !(wire.to.kind === 'terminal' && wire.to.componentId === id));
+          state.selectedIds.delete(id);
+          if (state.selectedId === id) state.selectedId = null;
+          pruneJunctions();
+          updateMessage('Componente removido.');
+          renderInspectorAndAnalysis();
+        }
+      } else if (contextMenu.dataset.target === 'wire') {
+        const wire = state.wires.find((item) => item.id === id);
+        if (wire && action === 'reset-wire') {
+          wire.waypoints = [];
+          updateMessage('Traçado do fio redefinido.');
+        }
+        if (wire && action === 'add-wire-corner') {
+          const from = wireEndPoint(wire.from);
+          const to = wireEndPoint(wire.to);
+          if (from && to) {
+            const route = orthogonalRoute(from, to, wire.waypoints);
+            let longestIndex = 0;
+            let longest = -1;
+            route.slice(0, -1).forEach((point, index) => {
+              const length = Math.hypot(route[index + 1].x - point.x, route[index + 1].y - point.y);
+              if (length > longest) { longest = length; longestIndex = index; }
+            });
+            const a = route[longestIndex];
+            const b = route[longestIndex + 1];
+            const corner = { x: snap((a.x + b.x) / 2), y: snap((a.y + b.y) / 2) };
+            wire.waypoints = [...route.slice(1, -1), corner];
+            updateMessage('Novo canto adicionado ao fio.');
+          }
+        }
+        if (action === 'remove-wire') {
+          state.wires = state.wires.filter((item) => item.id !== id);
+          state.selectedWireIds.delete(id);
+          if (state.selectedWireId === id) state.selectedWireId = null;
+          pruneJunctions();
+          updateMessage('Fio removido.');
+        }
+        renderInspectorAndAnalysis();
+      }
+      closeContextMenu();
+    });
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-module]').forEach((button) => {
     button.addEventListener('click', () => {
       const lesson = lessons.find((item) => item.id === button.dataset.module);
@@ -1264,24 +2038,129 @@ function bindEvents(): void {
   });
   const canvas = document.querySelector<SVGSVGElement>('#circuit-canvas');
   if (canvas) {
+    canvas.addEventListener('contextmenu', (event) => {
+      if (!(event.target instanceof Element)) return;
+      event.preventDefault();
+      const component = event.target.closest<SVGGElement>('[data-component-id]');
+      if (component?.dataset.componentId) {
+        showContextMenu('component', component.dataset.componentId, event.clientX, event.clientY);
+        return;
+      }
+      const wire = event.target.closest<SVGGElement>('[data-wire-id]');
+      if (wire?.dataset.wireId) {
+        showContextMenu('wire', wire.dataset.wireId, event.clientX, event.clientY);
+      }
+    });
     canvas.addEventListener('pointerdown', (event) => {
       if (!(event.target instanceof Element)) return;
       state.suppressCanvasClick = false;
+      const point = canvasPoint(event);
+      if (state.tool === 'select') {
+        const wireEndHandle = event.target.closest<SVGElement>('[data-wire-end]');
+        if (wireEndHandle?.dataset.wireId) {
+          const wireId = wireEndHandle.dataset.wireId;
+          const endKind = wireEndHandle.dataset.wireEnd === 'start' ? 'start' : 'end';
+          const wire = state.wires.find((item) => item.id === wireId);
+          if (wire) {
+            event.preventDefault();
+            event.stopPropagation();
+            const fromPt = wireEndPoint(wire.from);
+            const toPt = wireEndPoint(wire.to);
+            if (fromPt && toPt) {
+              const origRoute = orthogonalRoute(fromPt, toPt, wire.waypoints);
+              const detachedPt = endKind === 'start' ? fromPt : toPt;
+              if (endKind === 'start') wire.from = { kind: 'point', x: detachedPt.x, y: detachedPt.y };
+              else wire.to = { kind: 'point', x: detachedPt.x, y: detachedPt.y };
+              pruneJunctions();
+              state.wireEdit = {
+                wireId: wire.id,
+                pointerId: event.pointerId,
+                kind: 'endpoint',
+                index: endKind === 'start' ? 0 : origRoute.length - 1,
+                endpoint: endKind,
+                start: point,
+                origRoute,
+              };
+              canvas.setPointerCapture(event.pointerId);
+              renderCanvasContents();
+              renderAnalysis();
+              updateMessage('Arraste a ponta para reconectar a outro terminal ou solte na grade.');
+              return;
+            }
+          }
+        }
+        const wireWaypointHandle = event.target.closest<SVGElement>('[data-wire-waypoint]');
+        if (wireWaypointHandle?.dataset.wireId) {
+          const wireId = wireWaypointHandle.dataset.wireId;
+          const wpIndex = Number(wireWaypointHandle.dataset.wireWaypoint ?? 0);
+          const wire = state.wires.find((item) => item.id === wireId);
+          if (wire) {
+            const fromPt = wireEndPoint(wire.from);
+            const toPt = wireEndPoint(wire.to);
+            if (fromPt && toPt) {
+              event.preventDefault();
+              event.stopPropagation();
+              const origRoute = orthogonalRoute(fromPt, toPt, wire.waypoints);
+              wire.waypoints = origRoute.slice(1, -1).map((item) => ({ ...item }));
+              state.wireEdit = {
+                wireId: wire.id,
+                pointerId: event.pointerId,
+                kind: 'vertex',
+                index: wpIndex + 1,
+                start: point,
+                origRoute,
+              };
+              canvas.setPointerCapture(event.pointerId);
+              return;
+            }
+          }
+        }
+        const wireSegment = event.target.closest<SVGElement>('[data-wire-segment-index]');
+        const wireEditId = wireSegment?.dataset.wireId ?? wireSegment?.closest<SVGGElement>('[data-wire-id]')?.dataset.wireId;
+        if (wireEditId && (state.selectedWireId === wireEditId || state.selectedWireIds.has(wireEditId)) && wireSegment) {
+          const wire = state.wires.find((item) => item.id === wireEditId);
+          const fromPt = wire ? wireEndPoint(wire.from) : null;
+          const toPt = wire ? wireEndPoint(wire.to) : null;
+          if (wire && fromPt && toPt) {
+            event.preventDefault();
+            event.stopPropagation();
+            const origRoute = orthogonalRoute(fromPt, toPt, wire.waypoints);
+            const segIndex = Number(wireSegment.dataset.wireSegmentIndex ?? 0);
+            const a = origRoute[segIndex];
+            const b = origRoute[segIndex + 1];
+            const horizontal = a && b ? Math.abs(a.y - b.y) < 1 : true;
+            state.wireEdit = {
+              wireId: wireEditId,
+              pointerId: event.pointerId,
+              kind: 'segment',
+              index: segIndex,
+              start: point,
+              origRoute,
+              horizontal,
+            };
+            canvas.setPointerCapture(event.pointerId);
+            return;
+          }
+        }
+      }
       const handle = event.target.closest<SVGGElement>('[data-rotate-handle]');
       if (handle) {
         event.preventDefault();
         rotateSelected();
         return;
       }
-      const point = canvasPoint(event);
       const terminal = event.target.closest<SVGGElement>('[data-terminal]')?.dataset.terminal;
       if (terminal && (state.tool === 'select' || state.tool === 'wire')) {
         event.preventDefault();
         if (state.wireDraft) return;
-        state.selectedId = terminal.split(':')[0];
+        const startEnd = parseTerminalId(terminal);
+        if (!startEnd) return;
+        const startPt = wireEndPoint(startEnd) ?? point;
+        state.selectedId = startEnd.componentId;
         state.selectedWireId = null;
-        state.wireDraft = { from: terminal, points: [], cursor: point, pointerId: event.pointerId, moved: false };
+        state.wireDraft = { from: startEnd, points: [], cursor: startPt, pointerId: event.pointerId, moved: false, bend: 'h' };
         canvas.setPointerCapture(event.pointerId);
+        canvas.querySelectorAll('.rotation-handle').forEach((el) => el.remove());
         event.target.closest<SVGGElement>('[data-component-id]')?.classList.add('selected');
         renderInspector();
         updateWirePreviewElement();
@@ -1294,13 +2173,35 @@ function bindEvents(): void {
       if (id) {
         const component = state.components.find((item) => item.id === id);
         if (!component) return;
-        state.selectedId = id;
+        if (event.shiftKey) {
+          if (state.selectedIds.has(id)) state.selectedIds.delete(id);
+          else state.selectedIds.add(id);
+        } else if (!state.selectedIds.has(id)) {
+          state.selectedIds.clear();
+          state.selectedWireIds.clear();
+          state.selectedIds.add(id);
+        }
+        state.selectedId = state.selectedIds.size === 1 ? id : null;
         state.selectedWireId = null;
         canvas.querySelectorAll('.component.selected').forEach((item) => item.classList.remove('selected'));
         componentGroup.classList.add('selected');
         renderInspector();
         if (event.ctrlKey) {
           state.rotating = { id, pointerId: event.pointerId, start: point, rotated: false };
+          canvas.setPointerCapture(event.pointerId);
+        } else if (state.selectedIds.size > 1 || state.selectedWireIds.size > 0) {
+          state.groupDragging = {
+            pointerId: event.pointerId,
+            start: point,
+            componentIds: [...state.selectedIds],
+            wireIds: [...state.selectedWireIds],
+            origins: new Map(state.components.filter((item) => state.selectedIds.has(item.id)).map((item) => [item.id, { x: item.x, y: item.y }])),
+            wireOrigins: new Map(state.wires.filter((wire) => state.selectedWireIds.has(wire.id)).map((wire) => [wire.id, wire.waypoints.map((item) => ({ ...item }))])),
+            wireEndOrigins: new Map(state.wires.filter((wire) => state.selectedWireIds.has(wire.id)).map((wire) => [wire.id, {
+              from: wire.from.kind === 'point' ? { x: wire.from.x, y: wire.from.y } : undefined,
+              to: wire.to.kind === 'point' ? { x: wire.to.x, y: wire.to.y } : undefined,
+            }])),
+          };
           canvas.setPointerCapture(event.pointerId);
         } else {
           state.suppressCanvasClick = true;
@@ -1311,27 +2212,109 @@ function bindEvents(): void {
       }
       const wireGroup = event.target.closest<SVGGElement>('[data-wire-id]');
       if (wireGroup?.dataset.wireId) {
+        state.suppressCanvasClick = true;
         state.selectedId = null;
         state.selectedWireId = wireGroup.dataset.wireId;
+        if (event.shiftKey) {
+          if (state.selectedWireIds.has(wireGroup.dataset.wireId)) state.selectedWireIds.delete(wireGroup.dataset.wireId);
+          else state.selectedWireIds.add(wireGroup.dataset.wireId);
+        } else {
+          state.selectedIds.clear();
+          state.selectedWireIds.clear();
+          state.selectedWireIds.add(wireGroup.dataset.wireId);
+        }
         canvas.querySelectorAll('.wire-segment.selected').forEach((item) => item.classList.remove('selected'));
         wireGroup.classList.add('selected');
         renderInspector();
+        renderCanvasContents();
+        return;
+      }
+      if (!event.target.closest('[data-component-id]') && !event.target.closest('[data-wire-id]')) {
+        state.marquee = { pointerId: event.pointerId, start: point, current: point, additive: event.shiftKey };
+        canvas.setPointerCapture(event.pointerId);
+        updateMarqueeElement();
       }
     });
     canvas.addEventListener('pointermove', (event) => {
       const point = canvasPoint(event);
+      if (state.marquee?.pointerId === event.pointerId) {
+        state.marquee.current = point;
+        updateMarqueeElement();
+      }
+      if (state.groupDragging?.pointerId === event.pointerId) {
+        const drag = state.groupDragging;
+        const dx = snap(point.x - drag.start.x);
+        const dy = snap(point.y - drag.start.y);
+        for (const [id, origin] of drag.origins) {
+          const component = state.components.find((item) => item.id === id);
+          if (!component) continue;
+          component.x = Math.min(WIDTH - GRID, Math.max(GRID, origin.x + dx));
+          component.y = Math.min(HEIGHT - GRID, Math.max(GRID, origin.y + dy));
+        }
+        for (const [id, points] of drag.wireOrigins) {
+          const wire = state.wires.find((item) => item.id === id);
+          if (!wire) continue;
+          wire.waypoints = points.map((item) => ({ x: item.x + dx, y: item.y + dy }));
+          const endOrigin = drag.wireEndOrigins.get(id);
+          if (endOrigin?.from && wire.from.kind === 'point') {
+            wire.from = { kind: 'point', x: endOrigin.from.x + dx, y: endOrigin.from.y + dy };
+          }
+          if (endOrigin?.to && wire.to.kind === 'point') {
+            wire.to = { kind: 'point', x: endOrigin.to.x + dx, y: endOrigin.to.y + dy };
+          }
+          updateWireGeometry(wire);
+        }
+        for (const componentId of drag.componentIds) {
+          const component = state.components.find((item) => item.id === componentId);
+          if (component) updateDraggedComponent(component);
+        }
+      }
+      if (state.wireEdit?.pointerId === event.pointerId) {
+        const edit = state.wireEdit;
+        const wire = state.wires.find((item) => item.id === edit.wireId);
+        if (!wire) return;
+        if (edit.kind === 'endpoint') {
+          const otherEnd = edit.endpoint === 'start' ? wire.to : wire.from;
+          const target = findSnapTarget(point, wire.id, otherEnd);
+          state.snapTarget = target;
+          const nextPt = target ? target.point : point;
+          if (edit.endpoint === 'start') wire.from = { kind: 'point', x: nextPt.x, y: nextPt.y };
+          else wire.to = { kind: 'point', x: nextPt.x, y: nextPt.y };
+          const from = wireEndPoint(wire.from);
+          const to = wireEndPoint(wire.to);
+          if (from && to) {
+            updateWireGeometry(wire, orthogonalRoute(from, to, wire.waypoints));
+          }
+          updateSnapIndicator(target);
+        } else {
+          const { route } = computeEditedWireRoute(edit, point, false);
+          updateWireGeometry(wire, route);
+        }
+      }
       if (state.wireDraft?.pointerId === null) {
-        state.wireDraft.cursor = { x: snap(point.x), y: snap(point.y) };
-        const start = endpointPoint(state.wireDraft.from);
+        const start = wireEndPoint(state.wireDraft.from);
+        const target = findSnapTarget(point, undefined, state.wireDraft.from);
+        state.snapTarget = target;
+        state.wireDraft.cursor = target ? target.point : point;
+        if (start && !state.wireDraft.points.length && Math.hypot(point.x - start.x, point.y - start.y) > 8) {
+          state.wireDraft.bend = Math.abs(point.x - start.x) >= Math.abs(point.y - start.y) ? 'h' : 'v';
+        }
         const preview = canvas.querySelector<SVGPathElement>('.wire-preview');
-        if (start && preview) preview.setAttribute('d', makeWirePath(start, state.wireDraft.cursor, state.wireDraft.points));
+        if (start && preview) preview.setAttribute('d', makeWirePreviewPath(start, state.wireDraft.cursor, state.wireDraft.points, state.wireDraft.bend));
+        updateSnapIndicator(target);
       }
       if (state.wireDraft?.pointerId === event.pointerId) {
-        const start = endpointPoint(state.wireDraft.from);
-        if (start && Math.hypot(point.x - start.x, point.y - start.y) > 4) state.wireDraft.moved = true;
-        state.wireDraft.cursor = { x: snap(point.x), y: snap(point.y) };
+        const start = wireEndPoint(state.wireDraft.from);
+        if (start && Math.hypot(point.x - start.x, point.y - start.y) > 4) {
+          state.wireDraft.moved = true;
+          if (!state.wireDraft.points.length) state.wireDraft.bend = Math.abs(point.x - start.x) >= Math.abs(point.y - start.y) ? 'h' : 'v';
+        }
+        const target = findSnapTarget(point, undefined, state.wireDraft.from);
+        state.snapTarget = target;
+        state.wireDraft.cursor = target ? target.point : point;
         const preview = canvas.querySelector<SVGPathElement>('.wire-preview');
-        if (preview && start) preview.setAttribute('d', makeWirePath(start, state.wireDraft.cursor, state.wireDraft.points));
+        if (preview && start) preview.setAttribute('d', makeWirePreviewPath(start, state.wireDraft.cursor, state.wireDraft.points, state.wireDraft.bend));
+        updateSnapIndicator(target);
       }
       if (state.rotating?.pointerId === event.pointerId) {
         const rotation = state.rotating;
@@ -1349,30 +2332,86 @@ function bindEvents(): void {
       }
     });
     const stopPointerOperation = (event: PointerEvent): void => {
+      if (state.marquee?.pointerId === event.pointerId) {
+        if (event.type === 'pointercancel') {
+          clearMarquee();
+          renderInspector();
+          renderCanvasContents();
+        } else {
+          const marquee = state.marquee;
+          const rect = rectForPoints(marquee.start, canvasPoint(event));
+          if (!marquee.additive) {
+            state.selectedIds.clear();
+            state.selectedWireIds.clear();
+          }
+          for (const component of state.components) {
+            if (pointInRect({ x: component.x, y: component.y }, rect)) {
+              if (marquee.additive && state.selectedIds.has(component.id)) state.selectedIds.delete(component.id);
+              else state.selectedIds.add(component.id);
+            }
+          }
+          for (const wire of state.wires) {
+            const from = wireEndPoint(wire.from);
+            const to = wireEndPoint(wire.to);
+            if (!from || !to) continue;
+            const route = orthogonalRoute(from, to, wire.waypoints);
+            const crosses = route.slice(0, -1).some((point, index) => segmentIntersectsRect(point, route[index + 1], rect));
+            if (crosses) {
+              if (marquee.additive && state.selectedWireIds.has(wire.id)) state.selectedWireIds.delete(wire.id);
+              else state.selectedWireIds.add(wire.id);
+            }
+          }
+          state.selectedId = state.selectedIds.size === 1 && state.selectedWireIds.size === 0 ? [...state.selectedIds][0] : null;
+          state.selectedWireId = state.selectedWireIds.size === 1 && state.selectedIds.size === 0 ? [...state.selectedWireIds][0] : null;
+          if (rect.width > 4 || rect.height > 4) state.suppressCanvasClick = true;
+          clearMarquee();
+          renderInspector();
+          renderCanvasContents();
+        }
+      }
+      if (state.groupDragging?.pointerId === event.pointerId) {
+        state.groupDragging = null;
+        renderInspectorAndAnalysis();
+      }
+      if (state.wireEdit?.pointerId === event.pointerId) {
+        const edit = state.wireEdit;
+        state.wireEdit = null;
+        state.suppressCanvasClick = true;
+        commitWireEdit(edit, canvasPoint(event), event.type === 'pointercancel');
+      }
       if (state.wireDraft?.pointerId === event.pointerId) {
         const draft = state.wireDraft;
+        const point = canvasPoint(event);
+        state.snapTarget = null;
+        updateSnapIndicator(null);
         if (event.type === 'pointercancel') {
           state.wireDraft = null;
           removeWirePreviewElement();
+          renderCanvasContents();
         } else if (!draft.moved && state.tool === 'wire') {
           draft.pointerId = null;
-          draft.cursor = endpointPoint(draft.from) ?? draft.cursor;
+          draft.cursor = wireEndPoint(draft.from) ?? draft.cursor;
           updateMessage('Fio iniciado. Clique na grade para criar quinas ou em um terminal ou fio para concluir.');
           updateWirePreviewElement();
         } else {
           if (!draft.moved) {
             state.wireDraft = null;
             removeWirePreviewElement();
+            renderCanvasContents();
           } else {
-            const hit = document.elementFromPoint(event.clientX, event.clientY);
-            const terminalTarget = hit instanceof Element ? hit.closest<SVGGElement>('[data-terminal]')?.dataset.terminal : undefined;
-            const wireId = hit instanceof Element ? hit.closest<SVGGElement>('[data-wire-id]')?.dataset.wireId : undefined;
-            if (terminalTarget) finishWireDraft(terminalTarget);
-            else if (wireId) {
-              const junctionId = splitWireAtPoint(wireId, canvasPoint(event));
-              if (junctionId) finishWireDraft(junctionId);
-              else finishWireAtCanvas(canvasPoint(event));
-            } else finishWireAtCanvas(canvasPoint(event));
+            const target = findSnapTarget(point, undefined, draft.from);
+            if (target) {
+              finishWireDraft(target.end);
+            } else {
+              const wireHit = findWireSegmentTarget(point);
+              if (wireHit) {
+                const junctionEnd = splitWireAtPoint(wireHit.wireId, point);
+                if (junctionEnd) finishWireDraft(junctionEnd);
+                else finishWireAtCanvas(point);
+              } else {
+                finishWireAtCanvas(point);
+              }
+            }
           }
         }
         state.suppressCanvasClick = event.type === 'pointercancel' || draft.moved;
@@ -1399,6 +2438,7 @@ function bindEvents(): void {
           state.wires = state.wires.filter((wire) => wire.id !== wireId);
           pruneJunctions();
           state.selectedWireId = null;
+          state.selectedWireIds.delete(wireId);
           updateMessage('Fio apagado pela borracha.');
           renderInspectorAndAnalysis();
           return;
@@ -1414,8 +2454,9 @@ function bindEvents(): void {
       }
       const terminal = event.target.closest<SVGGElement>('[data-terminal]')?.dataset.terminal;
       if (terminal && state.wireDraft?.pointerId === null) {
-        if (terminal === state.wireDraft.from) return;
-        finishWireDraft(terminal);
+        const end = parseTerminalId(terminal);
+        if (!end || wireEndEquals(end, state.wireDraft.from)) return;
+        finishWireDraft(end);
         return;
       }
       if (terminal && state.tool === 'wire') {
@@ -1423,14 +2464,19 @@ function bindEvents(): void {
         return;
       }
       if (state.wireDraft && state.wireDraft.pointerId === null) {
-        const wireId = event.target.closest<SVGGElement>('[data-wire-id]')?.dataset.wireId;
-        if (wireId) {
-          const junctionId = splitWireAtPoint(wireId, canvasPoint(event));
-          if (junctionId) finishWireDraft(junctionId);
+        const point = canvasPoint(event);
+        const target = findSnapTarget(point, undefined, state.wireDraft.from);
+        if (target) {
+          finishWireDraft(target.end);
           return;
         }
-        const point = canvasPoint(event);
-        const start = endpointPoint(state.wireDraft.from);
+        const wireId = event.target.closest<SVGElement>('[data-wire-id]')?.dataset.wireId;
+        if (wireId) {
+          const junctionEnd = splitWireAtPoint(wireId, point);
+          if (junctionEnd) finishWireDraft(junctionEnd);
+          return;
+        }
+        const start = wireEndPoint(state.wireDraft.from);
         if (start && Math.hypot(point.x - start.x, point.y - start.y) < 16) return;
         const vertex = { x: snap(point.x), y: snap(point.y) };
         state.wireDraft.points.push(vertex);
@@ -1439,10 +2485,13 @@ function bindEvents(): void {
         renderCanvasContents();
         return;
       }
-      const wireId = event.target.closest<SVGGElement>('[data-wire-id]')?.dataset.wireId;
+      const wireId = event.target.closest<SVGElement>('[data-wire-id]')?.dataset.wireId;
       if (wireId && state.tool === 'select') {
         state.selectedId = null;
         state.selectedWireId = wireId;
+        state.selectedIds.clear();
+        state.selectedWireIds.clear();
+        state.selectedWireIds.add(wireId);
         renderInspector();
         renderCanvasContents();
         return;
@@ -1456,7 +2505,31 @@ function bindEvents(): void {
           state.wireDraft.cursor = vertex;
           updateMessage('Quina fixada. Clique em outro terminal ou fio para concluir o traçado.');
           renderCanvasContents();
-        } else updateMessage('Clique em um terminal para iniciar o fio. Clique na grade para criar quinas.');
+        } else {
+          const point = canvasPoint(event);
+          const target = findSnapTarget(point);
+          const wire = target?.wireId ? state.wires.find((item) => item.id === target.wireId) : undefined;
+          if (wire && target?.end.kind === 'point') {
+            const startFree = wire.from.kind === 'point' && Math.hypot(wire.from.x - target.end.x, wire.from.y - target.end.y) <= 1 && isFreeWireEndpoint(wire.id, 'start');
+            const endFree = wire.to.kind === 'point' && Math.hypot(wire.to.x - target.end.x, wire.to.y - target.end.y) <= 1 && isFreeWireEndpoint(wire.id, 'end');
+            if (startFree || endFree) {
+              state.wireDraft = {
+                from: target.end,
+                points: [],
+                cursor: target.point,
+                pointerId: null,
+                moved: false,
+                bend: 'h',
+                continueWireId: wire.id,
+                continueEnd: startFree ? 'start' : 'end',
+              };
+              updateMessage('Fio livre encontrado. Continue o traçado até outro ponto ou terminal.');
+              renderCanvasContents();
+              return;
+            }
+          }
+          updateMessage('Clique em um terminal ou em uma ponta livre de fio para iniciar o traçado.');
+        }
         return;
       }
       if (state.tool === 'battery' || state.tool === 'resistor' || state.tool === 'switch') {
@@ -1465,6 +2538,8 @@ function bindEvents(): void {
       }
       state.selectedId = null;
       state.selectedWireId = null;
+      state.selectedIds.clear();
+      state.selectedWireIds.clear();
       renderInspector();
       renderCanvasContents();
     });
@@ -1487,9 +2562,11 @@ function bindEvents(): void {
         event.preventDefault();
         state.selectedId = null;
         state.selectedWireId = wireGroup.dataset.wireId;
-        canvas.querySelectorAll('.wire-segment.selected').forEach((item) => item.classList.remove('selected'));
-        wireGroup.classList.add('selected');
+        state.selectedIds.clear();
+        state.selectedWireIds.clear();
+        state.selectedWireIds.add(wireGroup.dataset.wireId);
         renderInspector();
+        renderCanvasContents();
         return;
       }
       const componentGroup = event.target.closest<SVGGElement>('[data-component-id]');
@@ -1497,13 +2574,44 @@ function bindEvents(): void {
         event.preventDefault();
         state.selectedId = componentGroup.dataset.componentId;
         state.selectedWireId = null;
-        canvas.querySelectorAll('.component.selected').forEach((item) => item.classList.remove('selected'));
-        componentGroup.classList.add('selected');
+        state.selectedIds.clear();
+        state.selectedWireIds.clear();
+        state.selectedIds.add(componentGroup.dataset.componentId);
         renderInspector();
+        renderCanvasContents();
       }
     });
     canvas.addEventListener('dblclick', (event) => {
       if (!(event.target instanceof Element)) return;
+      const wireSegment = event.target.closest<SVGElement>('[data-wire-segment-index]');
+      const wireId = wireSegment?.dataset.wireId ?? wireSegment?.closest<SVGGElement>('[data-wire-id]')?.dataset.wireId;
+      if (wireSegment && wireId) {
+        const wire = state.wires.find((item) => item.id === wireId);
+        if (!wire) return;
+        const from = wireEndPoint(wire.from);
+        const to = wireEndPoint(wire.to);
+        if (!from || !to) return;
+        const route = orthogonalRoute(from, to, wire.waypoints);
+        const index = Number(wireSegment.dataset.wireSegmentIndex ?? 0);
+        const first = route[index];
+        const second = route[index + 1];
+        if (!first || !second) return;
+        const point = canvasPoint(event);
+        const snappedX = snap(point.x);
+        const snappedY = snap(point.y);
+        if (Math.abs(second.y - first.y) < 1) {
+          route.splice(index + 1, 0, { x: snappedX, y: first.y - GRID }, { x: snappedX, y: first.y });
+        } else {
+          route.splice(index + 1, 0, { x: first.x - GRID, y: snappedY }, { x: first.x, y: snappedY });
+        }
+        wire.waypoints = route.slice(1, -1);
+        state.selectedWireId = wireId;
+        state.selectedWireIds.clear();
+        state.selectedWireIds.add(wireId);
+        updateMessage('Novo canto adicionado ao fio.');
+        renderInspectorAndAnalysis();
+        return;
+      }
       const componentId = event.target.closest<SVGGElement>('[data-component-id]')?.dataset.componentId;
       if (!componentId) return;
       state.selectedId = componentId;
@@ -1539,13 +2647,13 @@ function projectToSegment(point: Point, from: Point, to: Point): { point: Point;
   return { point: projected, distance: Math.hypot(point.x - projected.x, point.y - projected.y) };
 }
 
-function splitWireAtPoint(wireId: string, point: Point): string | null {
+function splitWireAtPoint(wireId: string, point: Point): WireEnd | null {
   const wire = state.wires.find((item) => item.id === wireId);
   if (!wire) return null;
-  const from = endpointPoint(wire.from);
-  const to = endpointPoint(wire.to);
+  const from = wireEndPoint(wire.from);
+  const to = wireEndPoint(wire.to);
   if (!from || !to) return null;
-  const route = orthogonalRoute(from, to, wire.points);
+  const route = orthogonalRoute(from, to, wire.waypoints);
   let best: { point: Point; distance: number; index: number } | null = null;
   for (let index = 1; index < route.length; index++) {
     const projection = projectToSegment(point, route[index - 1], route[index]);
@@ -1555,33 +2663,78 @@ function splitWireAtPoint(wireId: string, point: Point): string | null {
   if (Math.hypot(best.point.x - from.x, best.point.y - from.y) < 2) return wire.from;
   if (Math.hypot(best.point.x - to.x, best.point.y - to.y) < 2) return wire.to;
 
-  const junctionId = `junction-${state.nextId++}`;
-  state.junctions.push({ id: junctionId, ...best.point });
-  const before = [...route.slice(1, best.index), best.point];
-  const after = route.slice(best.index, -1);
+  const junctionPt = { x: Math.round(best.point.x), y: Math.round(best.point.y) };
+  const junctionEnd: WireEnd = { kind: 'point', x: junctionPt.x, y: junctionPt.y };
+  if (!state.junctions.some((j) => Math.hypot(j.x - junctionPt.x, j.y - junctionPt.y) <= 2)) {
+    state.junctions.push({ id: `junction-${state.nextId++}`, x: junctionPt.x, y: junctionPt.y });
+  }
+  const before = simplifyOrthogonalPoints([from, ...route.slice(1, best.index), junctionPt]).slice(1, -1);
+  const after = simplifyOrthogonalPoints([junctionPt, ...route.slice(best.index, -1), to]).slice(1, -1);
   state.wires = state.wires.filter((item) => item.id !== wireId);
   state.wires.push(
-    { id: wireId, from: wire.from, to: junctionId, points: before },
-    { id: `wire-${state.nextId++}`, from: junctionId, to: wire.to, points: after },
+    { id: wireId, from: wire.from, to: junctionEnd, waypoints: before },
+    { id: `wire-${state.nextId++}`, from: junctionEnd, to: wire.to, waypoints: after },
   );
-  return junctionId;
+  return junctionEnd;
 }
 
-function finishWireDraft(target: string): void {
+function finishWireDraft(target: WireEnd): void {
   const draft = state.wireDraft;
-  if (!draft || target === draft.from) return;
-  const duplicate = state.wires.some((wire) => (wire.from === draft.from && wire.to === target) || (wire.to === draft.from && wire.from === target));
+  if (!draft || wireEndEquals(target, draft.from)) return;
+  let resolvedTarget = target;
+  const snapWireId = state.snapTarget?.wireId;
+  if (snapWireId && target.kind === 'point') {
+    const wire = state.wires.find((item) => item.id === snapWireId);
+    const isExistingEndpoint = wire && (
+      (wire.from.kind === 'point' && Math.hypot(wire.from.x - target.x, wire.from.y - target.y) <= 1)
+      || (wire.to.kind === 'point' && Math.hypot(wire.to.x - target.x, wire.to.y - target.y) <= 1));
+    if (!isExistingEndpoint) {
+      const split = splitWireAtPoint(snapWireId, target);
+      if (split) resolvedTarget = split;
+    }
+  }
+  if (draft.continueWireId) {
+    const wire = state.wires.find((item) => item.id === draft.continueWireId);
+    if (wire) {
+      if (draft.continueEnd === 'start') {
+        const oldFrom = wire.from;
+        wire.from = resolvedTarget;
+        wire.waypoints = [...draft.points].reverse().concat(
+          wireEndPoint(oldFrom) ? [wireEndPoint(oldFrom)!] : [],
+          wire.waypoints,
+        );
+      } else {
+        wire.to = resolvedTarget;
+        wire.waypoints = [...wire.waypoints, ...draft.points];
+      }
+      state.wireDraft = null;
+      state.snapTarget = null;
+      pruneJunctions();
+      updateMessage('Fio existente estendido. Nós e medidas atualizados.');
+      renderInspectorAndAnalysis();
+      return;
+    }
+  }
+  const duplicate = state.wires.some((wire) =>
+    (wireEndEquals(wire.from, draft.from) && wireEndEquals(wire.to, resolvedTarget))
+    || (wireEndEquals(wire.to, draft.from) && wireEndEquals(wire.from, resolvedTarget)));
   if (duplicate) {
     state.wireDraft = null;
+    state.snapTarget = null;
     updateMessage('Esses pontos já estão conectados por um fio.');
     renderCanvasContents();
     return;
   }
-  const from = endpointPoint(draft.from);
-  const to = endpointPoint(target);
+  const from = wireEndPoint(draft.from);
+  const to = wireEndPoint(resolvedTarget);
   if (!from || !to) return;
-  state.wires.push({ id: `wire-${state.nextId++}`, from: draft.from, to: target, points: [...draft.points] });
+  const waypoints = [...draft.points];
+  if (waypoints.length === 0 && Math.abs(from.x - to.x) > 1 && Math.abs(from.y - to.y) > 1) {
+    waypoints.push(draft.bend === 'h' ? { x: to.x, y: from.y } : { x: from.x, y: to.y });
+  }
+  state.wires.push({ id: `wire-${state.nextId++}`, from: draft.from, to: resolvedTarget, waypoints });
   state.wireDraft = null;
+  state.snapTarget = null;
   state.pendingTerminal = null;
   state.selectedWireId = null;
   updateMessage('Fio conectado. Os nós e as medidas foram atualizados.');
@@ -1593,30 +2746,41 @@ function finishWireDraft(target: string): void {
 function finishWireAtCanvas(point: Point): void {
   const draft = state.wireDraft;
   if (!draft || draft.pointerId === null) return;
-  const snapped = { x: snap(point.x), y: snap(point.y) };
-  if (draft.points.length === 0 && Math.hypot(snapped.x - (endpointPoint(draft.from)?.x ?? snapped.x), snapped.y - (endpointPoint(draft.from)?.y ?? snapped.y)) < 1) {
+  const snapped = {
+    x: Math.min(WIDTH - GRID, Math.max(GRID, snap(point.x))),
+    y: Math.min(HEIGHT - GRID, Math.max(GRID, snap(point.y))),
+  };
+  const from = wireEndPoint(draft.from);
+  if (draft.points.length === 0 && from && Math.hypot(snapped.x - from.x, snapped.y - from.y) < 1) {
     state.wireDraft = null;
+    state.snapTarget = null;
     renderCanvasContents();
     return;
   }
-  const endpointId = `junction-${state.nextId++}`;
-  state.junctions.push({ id: endpointId, ...snapped });
-  state.wires.push({ id: `wire-${state.nextId++}`, from: draft.from, to: endpointId, points: [...draft.points] });
+  const endPoint: WireEnd = { kind: 'point', x: snapped.x, y: snapped.y };
+  const waypoints = [...draft.points];
+  if (from && waypoints.length === 0 && Math.abs(from.x - snapped.x) > 1 && Math.abs(from.y - snapped.y) > 1) {
+    waypoints.push(draft.bend === 'h' ? { x: snapped.x, y: from.y } : { x: from.x, y: snapped.y });
+  }
+  state.wires.push({ id: `wire-${state.nextId++}`, from: draft.from, to: endPoint, waypoints });
   state.wireDraft = null;
-  updateMessage('Trecho de fio finalizado em um novo ponto de conexão.');
+  state.snapTarget = null;
+  updateMessage('Trecho de fio finalizado em um ponto livre na grade.');
   renderInspectorAndAnalysis();
 }
 
 function connectTerminal(terminal: string): void {
+  const end = parseTerminalId(terminal);
+  if (!end) return;
   if (!state.wireDraft) {
-    const point = endpointPoint(terminal);
+    const point = wireEndPoint(end);
     if (!point) return;
-    state.wireDraft = { from: terminal, points: [], cursor: point, pointerId: null, moved: false };
+    state.wireDraft = { from: end, points: [], cursor: point, pointerId: null, moved: false, bend: 'h' };
     updateMessage('Fio iniciado. Clique na grade para criar quinas ou em outro terminal para concluir.');
     renderCanvasContents();
     return;
   }
-  finishWireDraft(terminal);
+  finishWireDraft(end);
 }
 
 function handleCommand(command: string): void {
@@ -1624,8 +2788,10 @@ function handleCommand(command: string): void {
   if (command === 'clear') clearCircuit();
   if (command === 'rotate') rotateSelected();
   if (command === 'delete') deleteSelected();
-  if (command === 'delete-wire' && state.selectedWireId) {
-    state.wires = state.wires.filter((wire) => wire.id !== state.selectedWireId);
+  if (command === 'delete-wire' && (state.selectedWireId || state.selectedWireIds.size > 0)) {
+    const ids = state.selectedWireIds.size > 0 ? [...state.selectedWireIds] : state.selectedWireId ? [state.selectedWireId] : [];
+    state.wires = state.wires.filter((wire) => !ids.includes(wire.id));
+    ids.forEach((id) => state.selectedWireIds.delete(id));
     pruneJunctions();
     state.selectedWireId = null;
     updateMessage('Fio removido.');
@@ -1751,7 +2917,21 @@ function handleAction(action: string): void {
 }
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeContextMenu();
+  if (event.key === 'Tab' && state.wireDraft) {
+    event.preventDefault();
+    state.wireDraft.bend = state.wireDraft.bend === 'h' ? 'v' : 'h';
+    const start = wireEndPoint(state.wireDraft.from);
+    if (start) {
+      const preview = document.querySelector<SVGPathElement>('#circuit-layer .wire-preview');
+      preview?.setAttribute('d', makeWirePreviewPath(start, state.wireDraft.cursor, state.wireDraft.points, state.wireDraft.bend));
+    }
+  }
   if (event.key === 'Escape') {
+    if (state.marquee) {
+      clearMarquee();
+      renderCanvasContents();
+    }
     const modal = document.querySelector<HTMLDivElement>('#about-modal');
     if (modal && !modal.hidden) modal.hidden = true;
     if (state.pendingTerminal) {
@@ -1761,24 +2941,26 @@ document.addEventListener('keydown', (event) => {
     }
     if (state.wireDraft) {
       state.wireDraft = null;
+      state.snapTarget = null;
       state.pendingTerminal = null;
+      updateSnapIndicator(null);
       updateMessage('Traçado de fio cancelado.');
       renderCanvasContents();
     }
   }
   if ((event.key === 'Delete' || event.key === 'Backspace') && !(event.target instanceof HTMLInputElement)) {
-    if (state.selectedWireId) {
-      state.wires = state.wires.filter((wire) => wire.id !== state.selectedWireId);
-      pruneJunctions();
-      state.selectedWireId = null;
-      updateMessage('Fio removido.');
-      renderInspectorAndAnalysis();
-    } else deleteSelected();
+    event.preventDefault();
+    deleteSelected();
   }
   if ((event.key === 'r' || event.key === 'R') && !event.ctrlKey && !event.altKey && !event.metaKey && !(event.target instanceof HTMLInputElement) && state.selectedId && document.querySelector('#circuit-canvas')) {
     event.preventDefault();
     rotateSelected();
   }
+});
+
+document.addEventListener('pointerdown', (event) => {
+  const menu = document.querySelector<HTMLDivElement>('#circuit-context-menu');
+  if (menu && !menu.hidden && event.target instanceof Node && !menu.contains(event.target)) closeContextMenu();
 });
 
 document.addEventListener('click', (event) => {
@@ -1794,6 +2976,10 @@ document.addEventListener('click', (event) => {
   if (target === modal && modal) modal.hidden = true;
 });
 
+window.addEventListener('blur', () => {
+  if (state.marquee) clearMarquee();
+});
+
 document.addEventListener('input', (event) => {
   const input = event.target;
   if (!(input instanceof HTMLInputElement) || input.dataset.property !== 'value') return;
@@ -1803,7 +2989,24 @@ document.addEventListener('input', (event) => {
     updateMessage('Informe um valor maior que zero para continuar a simulação.');
     return;
   }
-  component.value = value;
+  component.value = normalizeComponentValue(component, value);
+  renderCanvasContents();
+  renderAnalysis();
+  renderInspectorMeasurements(component);
+});
+
+document.addEventListener('change', (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || input.dataset.property !== 'value') return;
+  const component = state.components.find((item) => item.id === state.selectedId);
+  if (!component) return;
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= 0) {
+    input.value = String(component.value);
+    return;
+  }
+  component.value = normalizeComponentValue(component, value);
+  input.value = String(component.value);
   renderCanvasContents();
   renderAnalysis();
   renderInspectorMeasurements(component);
