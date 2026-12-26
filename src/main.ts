@@ -1318,11 +1318,11 @@ function renderScreen(lesson: Lesson): string {
 }
 
 function renderFooter(): string {
-  return `<footer class="footer"><button class="brand brand-button footer-brand" type="button" data-action="home" aria-label="Voltar ao início"><span class="brand-mark">C</span><span>Circuito<span class="brand-light">Lab</span></span></button><div class="footer-meta"><span>Objeto de Aprendizagem · Física · Ensino Médio</span><span>UFERSA · Prática de Ensino III</span></div><button class="license-badge" type="button" data-action="sources" aria-label="Ver créditos, fontes e licença">CC BY 4.0 <span>ⓘ</span></button></footer>`;
+  return `<footer class="footer"><button class="brand brand-button footer-brand" type="button" data-action="home" aria-label="Voltar ao início"><span class="brand-mark">O</span><span>Ohm<span class="brand-light">Lab</span></span></button><div class="footer-meta"><span>Objeto de Aprendizagem · Física · Ensino Médio</span><span>UFERSA · Prática de Ensino III</span></div><button class="license-badge" type="button" data-action="sources" aria-label="Ver créditos, fontes e licença">CC BY 4.0 <span>ⓘ</span></button></footer>`;
 }
 
 function renderAboutModal(): string {
-  return `<div class="modal-backdrop" id="about-modal" hidden><section class="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title"><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button><div class="eyebrow">SOBRE O OBJETO</div><h2 id="about-title">Circuito Lab</h2><p>Objeto de aprendizagem com editor livre de circuitos resistivos CC para estudantes do ensino médio.</p><h3>Autoria</h3><p>José Pedro Fagundes Gadelha, Máspoly Gênes de Paiva Filho e Felipe Gabriel Santos da Silva.<br />UFERSA · Prática de Ensino III.</p><h3>Fontes de estudo</h3><ul><li><em>Noções básicas de circuitos elétricos: Lei de Ohm e Leis de Kirchhoff.</em> Projeto VISIR+.</li><li><em>Capítulo III — Circuitos Resistivos.</em></li><li>FERGÜTZ, Marcos. <em>Circuitos elétricos: conceitos básicos.</em> Slides de revisão, 2014.</li></ul><p>Textos e diagramas próprios elaborados para fins didáticos com base nos conceitos dessas fontes. As figuras originais não foram reproduzidas.</p><div class="license-modal">Licença do objeto: <strong>Creative Commons Atribuição 4.0 Internacional (CC BY 4.0)</strong>.</div></section></div>`;
+  return `<div class="modal-backdrop" id="about-modal" hidden><section class="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-title"><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button><div class="eyebrow">SOBRE O OBJETO</div><h2 id="about-title">OhmLab</h2><p>Objeto de aprendizagem com editor livre de circuitos resistivos CC para estudantes do ensino médio.</p><h3>Autoria</h3><p>José Pedro Fagundes Gadelha, Máspoly Gênes de Paiva Filho e Felipe Gabriel Santos da Silva.<br />UFERSA · Prática de Ensino III.</p><h3>Fontes de estudo</h3><ul><li><em>Noções básicas de circuitos elétricos: Lei de Ohm e Leis de Kirchhoff.</em> Projeto VISIR+.</li><li><em>Capítulo III — Circuitos Resistivos.</em></li><li>FERGÜTZ, Marcos. <em>Circuitos elétricos: conceitos básicos.</em> Slides de revisão, 2014.</li></ul><p>Textos e diagramas próprios elaborados para fins didáticos com base nos conceitos dessas fontes. As figuras originais não foram reproduzidas.</p><div class="license-modal">Licença do objeto: <strong>Creative Commons Atribuição 4.0 Internacional (CC BY 4.0)</strong>.</div></section></div>`;
 }
 
 function render(): void {
@@ -1333,7 +1333,7 @@ function render(): void {
     : '<button class="text-button sandbox-nav-button" type="button" data-action="open-sandbox">Modo Sandbox</button>';
   app.innerHTML = `
     <header class="topbar">
-      <button class="brand brand-button" type="button" data-action="home" aria-label="Circuito Lab, início"><span class="brand-mark">C</span><span>Circuito<span class="brand-light">Lab</span></span></button>
+      <button class="brand brand-button" type="button" data-action="home" aria-label="OhmLab, início"><span class="brand-mark">O</span><span>Ohm<span class="brand-light">Lab</span></span></button>
       <div class="topbar-right"><span class="course-tag">FÍSICA · ENSINO MÉDIO</span>${sandboxButton}<button class="text-button" type="button" data-action="sources">Sobre o projeto</button></div>
     </header>
     <main id="main-content" class="app-main">${renderScreen(currentLesson())}${renderFooter()}</main>

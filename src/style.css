@@ -797,7 +797,7 @@ h1 span, .challenge-intro h2 span { color: var(--green); }
   .slide-dots span.active { width: 15px; }
 }
 
-/* Circuito Lab visual identity: an approachable physics instrument, not a dashboard. */
+/* OhmLab visual identity: an approachable physics instrument, not a dashboard. */
 :root {
   color: #17313e;
   background: #eef3f4;
